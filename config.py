@@ -95,6 +95,10 @@ PROMO_TRIGGERS = [
     "registration", "account", "broker", "invest", "profit share",
     "billetera", "pagos", "participantes", "wallet", "wallets",
     "vip open", "cupo", "cupos", "slot", "slots", "tragamonedas",
-    "pool", "pools", "poll", "polls"
+    "pool", "pools", "poll", "polls",
+    "servicio", "servicios", "servisio", "servisios",
+    "administración", "administracion", "administrar", "administrador",
+    "gestión", "gestion", "gestionar", "cuenta", "cuentas",
+    "service", "services", "administration", "management", "managed", "accounts"
 ]
 

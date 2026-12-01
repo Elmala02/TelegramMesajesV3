@@ -26,6 +26,10 @@ def test_filters_and_sanitizer():
         ("VIP OPEN 💎 mensaje para acceder", False),
         ("Todos los que piden VIP, estoy abriendo tragamonedas gratuitas, vamos 🚀\nVIP OPEN 💎\nMensaje para acceder👇\n@josejaqueoficial", False),
         ("Regístrate en Vantage broker para operar con spread bajo", True),
+        ("Ofrecemos servicio de administración de cuentas VIP", False),
+        ("Excelente servisio de gestion para tus cuentas", False),
+        ("Account management service available now", False),
+        ("Gestión de capital y administración profesional", False),
         ("MENSAJE NORMAL DE TRADING GOLD BUY 2600", True),
     ]
     

@@ -76,6 +76,10 @@ class TelegramReplicator:
             r"\bKIM\b": "Jose",
             r"\bvantage\b": "jose",
             r"\bVantage\b": "Jose",
+            r"(?<![@#])\bMizan\s*Prime\s*Traders?\b": "👑CLUB 10M",
+            r"(?<![@#])\bMizan\s*Prime\b": "👑CLUB 10M",
+            r"(?<![@#])\bMizan\s+Traders?\b": "👑CLUB 10M",
+            r"(?<![@#])\bmizan\b": "Jose",
             r"\bSezir\b": "@josejaqueoficial",
             r"\bsezir\b": "@josejaqueoficial",
             r":Addushi": ":jose",
@@ -289,14 +293,10 @@ class TelegramReplicator:
             logger.info("Filtro: Mensaje descartado por contener ZOOM.")
             return None
 
-        # 1.1 DESCARTE: Palabras no permitidas (billetera, pagos, participantes, wallet, pool, poll)
-        if re.search(r'\b(BILLETERA|BILLETERAS|PAGO|PAGOS|PARTICIPANTE|PARTICIPANTES|WALLET|WALLETS|POOL|POOLS|POLL|POLLS)\b', text_upper):
-            logger.info("Filtro: Mensaje descartado por contener palabras no permitidas (billetera, pagos, participantes, wallet, pool, poll).")
-            return None
-
-        # 1.2 DESCARTE: VIP OPEN, Cupos, Slots (o tragamonedas)
-        if re.search(r'\bVIP\s+OPEN\b', text_upper) or re.search(r'\b(CUPO|CUPOS|SLOT|SLOTS|TRAGAMONEDAS)\b', text_upper):
-            logger.info("Filtro: Mensaje descartado por contener VIP OPEN, cupos, slots o tragamonedas.")
+        # 1.1 DESCARTE: Palabras prohibidas (billetera, pagos, VIP OPEN, cupos, servicio, administración, gestión, cuentas, etc.)
+        prohibited_reason = self._contains_prohibited_promo_terms(text)
+        if prohibited_reason:
+            logger.info(f"Filtro: Mensaje descartado por contener palabras no permitidas ({prohibited_reason}).")
             return None
 
         # Si es una señal de trading explícita, OMITIR los descartes de reuniones/VIP/redes sociales
@@ -1790,6 +1790,26 @@ class TelegramReplicator:
             return True
         return False
 
+    def _contains_prohibited_promo_terms(self, text: str) -> str:
+        """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/servicio/administración/gestión/cuentas), o None."""
+        if not text:
+            return None
+        text_upper = text.upper()
+        if re.search(r'\b(BILLETERA|BILLETERAS|PAGO|PAGOS|PARTICIPANTE|PARTICIPANTES|WALLET|WALLETS|POOL|POOLS|POLL|POLLS)\b', text_upper):
+            return "billetera, pagos, participantes, wallet, pool, poll"
+        if re.search(r'\bVIP\s+OPEN\b', text_upper) or re.search(r'\b(CUPO|CUPOS|SLOT|SLOTS|TRAGAMONEDAS)\b', text_upper):
+            return "VIP OPEN, cupos, slots o tragamonedas"
+        if re.search(
+            r'\b(SERVICIO|SERVICIOS|SERVISIO|SERVISIOS|'
+            r'ADMINISTRACI[ÓO]N|ADMINISTRACIONES|ADMINISTRAR|ADMINISTRADOR|ADMINISTRADORES|'
+            r'GESTI[ÓO]N|GESTIONES|GESTIONAR|'
+            r'CUENTA|CUENTAS|'
+            r'SERVICE|SERVICES|ADMINISTRATION|MANAGEMENT|MANAGED|ACCOUNT|ACCOUNTS)\b',
+            text_upper
+        ):
+            return "servicio, administración, gestión o cuentas"
+        return None
+
     def _contains_bot_commands(self, text: str) -> bool:
         """Detecta comandos de Telegram (/signal, /start, /help, etc.) o menciones a comandos."""
         if not text:
@@ -1936,11 +1956,11 @@ class TelegramReplicator:
                 logger.info(f"Pipeline: Mensaje {msg_id} DESCARTADO tras traducción por contener comandos de bot.")
                 continue
 
-            # Descarte de seguridad post-traducción (VIP OPEN, cupos, slots, tragamonedas, etc.)
+            # Descarte de seguridad post-traducción (VIP OPEN, cupos, slots, servicio, administración, gestión, cuentas, etc.)
             if dest_final_text and not config.get('skip_promo_filters', False):
-                dest_upper = dest_final_text.upper()
-                if re.search(r'\bVIP\s+OPEN\b', dest_upper) or re.search(r'\b(CUPO|CUPOS|SLOT|SLOTS|TRAGAMONEDAS|BILLETERA|BILLETERAS|PAGO|PAGOS|PARTICIPANTE|PARTICIPANTES|WALLET|WALLETS|POOL|POOLS|POLL|POLLS)\b', dest_upper):
-                    logger.info(f"Pipeline: Mensaje {msg_id} DESCARTADO tras traducción por contener términos prohibidos (VIP OPEN / cupos / slots / pagos / pool).")
+                prohibited_reason = self._contains_prohibited_promo_terms(dest_final_text)
+                if prohibited_reason:
+                    logger.info(f"Pipeline: Mensaje {msg_id} DESCARTADO tras traducción por contener términos prohibidos ({prohibited_reason}).")
                     continue
 
             # Anteponer encabezado/título personalizado (ej: 👑 CLUB 10M | SEÑAL VIP 👑) si está configurado
@@ -2037,9 +2057,9 @@ class TelegramReplicator:
 
                 # Descarte de seguridad post-traducción en ediciones
                 if final_text:
-                    dest_upper = final_text.upper()
-                    if re.search(r'\bVIP\s+OPEN\b', dest_upper) or re.search(r'\b(CUPO|CUPOS|SLOT|SLOTS|TRAGAMONEDAS|BILLETERA|BILLETERAS|PAGO|PAGOS|PARTICIPANTE|PARTICIPANTES|WALLET|WALLETS|POOL|POOLS|POLL|POLLS)\b', dest_upper):
-                        logger.info(f"Edit: Msg {msg_id} edición descartada tras traducción por contener términos prohibidos.")
+                    prohibited_reason = self._contains_prohibited_promo_terms(final_text)
+                    if prohibited_reason:
+                        logger.info(f"Edit: Msg {msg_id} edición descartada tras traducción por contener términos prohibidos ({prohibited_reason}).")
                         continue
 
                 header = mapping.get('header', '')
