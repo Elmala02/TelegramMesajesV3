@@ -41,7 +41,7 @@ REPLICATION_MAP = {
         {"dest": -1004308389038, "name": "Grupo 3928036121", "priority": 1, "allow_media": True, "use_gemini": True}
     ],
     -1003992671981: [
-        {"dest": -1003797962974, "topic": 9585, "name": "Mr Golden", "priority": 1, "allow_media": True},
+        # {"dest": -1003797962974, "topic": 9585, "name": "Mr Golden", "priority": 1, "allow_media": True}, # Pausado: BALANCE ÉLITE / MIZAN PRIME TRADERS (-1001484000474) es ahora el nuevo Mr Golden
         # {"dest": -1004351918395, "name": "NASR", "priority": 1, "allow_media": True} # Destino anterior pausado
     ],
     "@NeuralTradeML_Bot": [
@@ -70,8 +70,10 @@ REPLICATION_MAP = {
     -1001948580252: [
         {"dest": -1004278563406, "name": "SILVER VIP", "priority": 1, "allow_media": True}
     ],
+    # NOTA: BALANCE ÉLITE (MIZAN PRIME TRADERS) es ahora el nuevo Mr Golden
     -1001484000474: [
-        {"dest": -1004457486115, "name": "BALANCE ÉLITE ⚖️👑", "priority": 1, "allow_media": False}
+        {"dest": -1003797962974, "topic": 9585, "name": "Mr Golden (Balance es ahora el nuevo Mr Golden)", "priority": 1, "allow_media": False},
+        # {"dest": -1004457486115, "name": "BALANCE ÉLITE ⚖️👑", "priority": 1, "allow_media": False} # Pausado: Balance es ahora el nuevo Mr Golden
     ],
     -1002096377970: [
         {"dest": -1005635704425, "name": "MASTER TRADE⚡", "priority": 1, "allow_media": True}
