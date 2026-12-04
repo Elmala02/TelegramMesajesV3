@@ -77,7 +77,9 @@ REPLICATION_MAP = {
         {"dest": -1005635704425, "name": "MASTER TRADE⚡", "priority": 1, "allow_media": True}
     ],
     -1002851894907: [
-        {"dest": -1005760224527, "name": "GOLD VAULT 🏦🟡", "priority": 1, "allow_media": True},
+        {"dest": -1005760224527, "name": "GOLD VAULT 🏦🟡", "priority": 1, "allow_media": True}
+    ],
+    -1003311896622: [
         {"dest": -1005791596852, "name": "NITRO FX 🔥📈", "priority": 1, "allow_media": False}
     ],
     -1001848807486: [
