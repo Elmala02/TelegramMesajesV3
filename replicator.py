@@ -1791,7 +1791,7 @@ class TelegramReplicator:
         return False
 
     def _contains_prohibited_promo_terms(self, text: str) -> str:
-        """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/servicio/administración/gestión/cuentas), o None."""
+        """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/servicio/administración/cuentas), o None."""
         if not text:
             return None
         text_upper = text.upper()
@@ -1802,12 +1802,11 @@ class TelegramReplicator:
         if re.search(
             r'\b(SERVICIO|SERVICIOS|SERVISIO|SERVISIOS|'
             r'ADMINISTRACI[ÓO]N|ADMINISTRACIONES|ADMINISTRAR|ADMINISTRADOR|ADMINISTRADORES|'
-            r'GESTI[ÓO]N|GESTIONES|GESTIONAR|'
             r'CUENTA|CUENTAS|'
-            r'SERVICE|SERVICES|ADMINISTRATION|MANAGEMENT|MANAGED|ACCOUNT|ACCOUNTS)\b',
+            r'SERVICE|SERVICES|ADMINISTRATION|ACCOUNT|ACCOUNTS)\b',
             text_upper
         ):
-            return "servicio, administración, gestión o cuentas"
+            return "servicio, administración o cuentas"
         return None
 
     def _contains_bot_commands(self, text: str) -> bool:

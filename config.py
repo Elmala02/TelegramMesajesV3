@@ -98,7 +98,7 @@ PROMO_TRIGGERS = [
     "pool", "pools", "poll", "polls",
     "servicio", "servicios", "servisio", "servisios",
     "administración", "administracion", "administrar", "administrador",
-    "gestión", "gestion", "gestionar", "cuenta", "cuentas",
-    "service", "services", "administration", "management", "managed", "accounts"
+    "cuenta", "cuentas",
+    "service", "services", "administration", "accounts"
 ]
 

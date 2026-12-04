@@ -29,7 +29,8 @@ def test_filters_and_sanitizer():
         ("Ofrecemos servicio de administración de cuentas VIP", False),
         ("Excelente servisio de gestion para tus cuentas", False),
         ("Account management service available now", False),
-        ("Gestión de capital y administración profesional", False),
+        ("Gestión de riesgo adecuada: usar stop loss siempre", True),
+        ("Buena gestion del capital en esta entrada BUY GOLD 2600", True),
         ("MENSAJE NORMAL DE TRADING GOLD BUY 2600", True),
     ]
     
