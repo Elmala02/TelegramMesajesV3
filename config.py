@@ -86,6 +86,9 @@ REPLICATION_MAP = {
     ],
     -1001848807486: [
         {"dest": -1006063220121, "name": "V8 GOLD 🏎️💨", "priority": 1, "allow_media": True, "allow_video": False}
+    ],
+    -1002034822451: [
+        {"dest": -1005947270559, "name": "VIP SYNDICATE 🦅⚡", "priority": 1, "allow_media": False}
     ]
 }
 

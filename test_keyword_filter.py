@@ -33,6 +33,14 @@ def test_filters_and_sanitizer():
         ("Buena gestion del capital en esta entrada BUY GOLD 2600", True),
         ("MENSAJE NORMAL DE TRADING GOLD BUY 2600", True),
     ]
+
+    ben_cases = [
+        ("Ben dice BUY XAUUSD 2600 SL 2590 TP 2610", "Jose dice BUY XAUUSD 2600 SL 2590 TP 2610"),
+        ("Ben's signal XAUUSD BUY 2600 SL 2590 TP 2610", "Jose signal XAUUSD BUY 2600 SL 2590 TP 2610"),
+        ("Bens / Benn / Beeen / Benny / Benjamin / B e n", "Jose / Jose / Jose / Jose / Jose / Jose"),
+        ("It has been a good day and bien hecho", "It has been a good day and bien hecho"),
+        ("Contacto @BenTraders #BenClub", "Contacto @josejaqueoficial @josejaqueoficial"),
+    ]
     
     print("--- 1. PRUEBAS DE FILTRADO DE PALABRAS ---")
     all_passed = True
@@ -41,6 +49,15 @@ def test_filters_and_sanitizer():
         passed = (result is not None) == expected_to_pass
         status = "PASÓ" if passed else "FALLÓ"
         print(f"[{status}] Texto: '{text[:45]}...' -> Permite envío: {result is not None}")
+        if not passed:
+            all_passed = False
+
+    print("\n--- 1.1 PRUEBAS DE REEMPLAZO DE 'BEN' Y VARIACIONES ---")
+    for text, expected_output in ben_cases:
+        result = replicator.apply_manual_filters(text)
+        passed = result == expected_output
+        status = "PASÓ" if passed else "FALLÓ"
+        print(f"[{status}] '{text}' -> '{result}' (esperado: '{expected_output}')")
         if not passed:
             all_passed = False
 
