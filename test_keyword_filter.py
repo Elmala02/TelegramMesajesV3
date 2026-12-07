@@ -31,6 +31,8 @@ def test_filters_and_sanitizer():
         ("Account management service available now", False),
         ("Gestión de riesgo adecuada: usar stop loss siempre", True),
         ("Buena gestion del capital en esta entrada BUY GOLD 2600", True),
+        ("Exclusivo para miembros del grupo hoy", False),
+        ("Nuevo miembro activo y membresía abierta", False),
         ("MENSAJE NORMAL DE TRADING GOLD BUY 2600", True),
     ]
 
@@ -38,6 +40,8 @@ def test_filters_and_sanitizer():
         ("Ben dice BUY XAUUSD 2600 SL 2590 TP 2610", "Jose dice BUY XAUUSD 2600 SL 2590 TP 2610"),
         ("Ben's signal XAUUSD BUY 2600 SL 2590 TP 2610", "Jose signal XAUUSD BUY 2600 SL 2590 TP 2610"),
         ("Bens / Benn / Beeen / Benny / Benjamin / B e n", "Jose / Jose / Jose / Jose / Jose / Jose"),
+        ("Star Trading y Star Tradin envían oro", "Jose y Jose envían oro"),
+        ("StarTrading / Star Trader con @StarTrading", "Jose / Jose con @josejaqueoficial"),
         ("It has been a good day and bien hecho", "It has been a good day and bien hecho"),
         ("Contacto @BenTraders #BenClub", "Contacto @josejaqueoficial @josejaqueoficial"),
     ]

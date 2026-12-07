@@ -90,6 +90,7 @@ class TelegramReplicator:
             r"(?<![@#])\bBe{3,}n+\b": "Jose",
             r"(?<![@#])\bB\s+e+\s+n+\b": "Jose",
             r"(?<![@#])\bBen\b": "Jose",
+            r"(?<![@#])\bStar\s*Trad(?:ings?|in|ers?)\b": "Jose",
             r"\bSezir\b": "@josejaqueoficial",
             r"\bsezir\b": "@josejaqueoficial",
             r":Addushi": ":jose",
@@ -1801,7 +1802,7 @@ class TelegramReplicator:
         return False
 
     def _contains_prohibited_promo_terms(self, text: str) -> str:
-        """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/servicio/administración/cuentas), o None."""
+        """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/miembros/servicio/administración/cuentas), o None."""
         if not text:
             return None
         text_upper = text.upper()
@@ -1809,6 +1810,8 @@ class TelegramReplicator:
             return "billetera, pagos, participantes, wallet, pool, poll"
         if re.search(r'\bVIP\s+OPEN\b', text_upper) or re.search(r'\b(CUPO|CUPOS|SLOT|SLOTS|TRAGAMONEDAS)\b', text_upper):
             return "VIP OPEN, cupos, slots o tragamonedas"
+        if re.search(r'\b(MIEMBRO|MIEMBROS|MEMBRES[IÍ]A|MEMBRES[IÍ]AS|MEMBER|MEMBERS|MEMBERSHIP)\b', text_upper):
+            return "miembros o membresías"
         if re.search(
             r'\b(SERVICIO|SERVICIOS|SERVISIO|SERVISIOS|'
             r'ADMINISTRACI[ÓO]N|ADMINISTRACIONES|ADMINISTRAR|ADMINISTRADOR|ADMINISTRADORES|'

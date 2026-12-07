@@ -106,6 +106,7 @@ PROMO_TRIGGERS = [
     "servicio", "servicios", "servisio", "servisios",
     "administración", "administracion", "administrar", "administrador",
     "cuenta", "cuentas",
+    "miembro", "miembros", "membresía", "membresia", "members", "membership",
     "service", "services", "administration", "accounts"
 ]
 
