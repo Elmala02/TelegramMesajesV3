@@ -54,55 +54,83 @@ async def main():
         # Resolver explícitamente entidades de origen y destino del REPLICATION_MAP
         logger.info("Resolviendo entidades de origen y destino del REPLICATION_MAP...")
         from telethon.utils import get_peer_id
-        
-        resolved_replication_map = {}
+        from telethon.tl.functions.messages import GetForumTopicsRequest
+
         dialogs_loaded = False
+
+        async def resolve_entity_with_candidates(raw_val):
+            nonlocal dialogs_loaded
+            candidates = [raw_val]
+            if isinstance(raw_val, int) and raw_val < 0:
+                s_abs = str(abs(raw_val))
+                if s_abs.startswith("100") and len(s_abs) > 10:
+                    candidates.append(-int(s_abs[3:]))
+                else:
+                    candidates.append(int(f"-100{s_abs}"))
+
+            for attempt_load in range(2):
+                for cand in candidates:
+                    try:
+                        ent = await client.get_entity(cand)
+                        return ent, get_peer_id(ent), candidates
+                    except Exception:
+                        continue
+                if attempt_load == 0 and not dialogs_loaded:
+                    try:
+                        await client.get_dialogs(limit=None)
+                        dialogs_loaded = True
+                    except Exception:
+                        break
+            return None, raw_val, candidates
+
+        resolved_replication_map = {}
         for source_key, configs in REPLICATION_MAP.items():
             cfg_list = configs if isinstance(configs, list) else [configs]
-            resolved_source_id = source_key
-            try:
-                source_entity = await client.get_entity(source_key)
-                resolved_source_id = get_peer_id(source_entity)
+            source_entity, resolved_source_id, src_cands = await resolve_entity_with_candidates(source_key)
+            if source_entity:
                 title = getattr(source_entity, 'title', None) or getattr(source_entity, 'username', str(source_key))
                 logger.info(f"  ✓ Origen resuelto: {source_key} -> {resolved_source_id} ('{title}')")
-            except Exception as e:
-                logger.warning(f"  ✗ No se pudo resolver entidad origen {source_key}: {e}")
+            else:
+                logger.warning(f"  ✗ No se pudo resolver entidad origen {source_key} (probados: {src_cands})")
 
             resolved_cfgs = []
             for cfg in cfg_list:
                 cfg_copy = dict(cfg)
                 dest_val = cfg_copy.get('dest')
-                resolved_ok = False
-                candidates = [dest_val]
-                if isinstance(dest_val, int) and dest_val < 0:
-                    s_abs = str(abs(dest_val))
-                    if s_abs.startswith("100") and len(s_abs) > 10:
-                        candidates.append(-int(s_abs[3:]))
-                    else:
-                        candidates.append(int(f"-100{s_abs}"))
+                dest_entity, resolved_dest_id, dest_cands = await resolve_entity_with_candidates(dest_val)
+                if dest_entity:
+                    cfg_copy['dest'] = resolved_dest_id
+                    title = getattr(dest_entity, 'title', None) or getattr(dest_entity, 'username', str(dest_val))
+                    logger.info(f"  ✓ Destino resuelto: {dest_val} -> {resolved_dest_id} ('{title}')")
+                else:
+                    logger.warning(f"  ✗ No se pudo resolver entidad destino {dest_val} (probados: {dest_cands})")
 
-                for attempt_load in range(2):
-                    for cand in candidates:
-                        try:
-                            dest_entity = await client.get_entity(cand)
-                            resolved_dest_id = get_peer_id(dest_entity)
-                            cfg_copy['dest'] = resolved_dest_id
-                            title = getattr(dest_entity, 'title', None) or getattr(dest_entity, 'username', str(cand))
-                            logger.info(f"  ✓ Destino resuelto: {dest_val} -> {resolved_dest_id} ('{title}')")
-                            resolved_ok = True
-                            break
-                        except Exception:
-                            continue
-                    if resolved_ok:
-                        break
-                    if attempt_load == 0 and not dialogs_loaded:
-                        try:
-                            await client.get_dialogs(limit=None)
-                            dialogs_loaded = True
-                        except Exception:
-                            break
-                if not resolved_ok:
-                    logger.warning(f"  ✗ No se pudo resolver entidad destino {dest_val} (probados: {candidates})")
+                # Resolver ID de tema de origen (source_topic_name -> source_topic) si es un foro
+                topic_name = cfg_copy.get('source_topic_name')
+                if topic_name and cfg_copy.get('source_topic') is None and source_entity:
+                    try:
+                        topics_res = await client(GetForumTopicsRequest(
+                            peer=source_entity,
+                            offset_date=None,
+                            offset_id=0,
+                            offset_topic=0,
+                            limit=100,
+                            q=topic_name
+                        ))
+                        topics = getattr(topics_res, 'topics', []) or []
+                        target_lower = topic_name.strip().lower()
+                        matched = next((t for t in topics if (getattr(t, 'title', '') or '').strip().lower() == target_lower), None)
+                        if not matched:
+                            matched = next((t for t in topics if target_lower in (getattr(t, 'title', '') or '').strip().lower()), None)
+                        if matched:
+                            cfg_copy['source_topic'] = matched.id
+                            logger.info(f"  ✓ Tema de foro resuelto en {resolved_source_id}: '{matched.title}' -> topic_id={matched.id}")
+                        else:
+                            avail = [getattr(t, 'title', str(getattr(t, 'id', ''))) for t in topics]
+                            logger.warning(f"  ✗ No se encontró el tema '{topic_name}' en {resolved_source_id}. Temas vistos: {avail}")
+                    except Exception as e_topic:
+                        logger.warning(f"  ✗ Error resolviendo tema '{topic_name}' en {resolved_source_id}: {e_topic}")
+
                 resolved_cfgs.append(cfg_copy)
 
             resolved_replication_map[resolved_source_id] = resolved_cfgs

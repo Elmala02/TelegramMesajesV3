@@ -89,6 +89,16 @@ REPLICATION_MAP = {
     ],
     -1002034822451: [
         {"dest": -1005947270559, "name": "VIP SYNDICATE 🦅⚡", "priority": 1, "allow_media": False}
+    ],
+    -1002385852838: [
+        {
+            "dest": -5741066435,
+            "name": "OMEGA GOLD 🪙🔥",
+            "priority": 1,
+            "allow_media": True,
+            "allow_video": False,
+            "source_topic_name": "Mcgarry and Gunter VIP"
+        }
     ]
 }
 

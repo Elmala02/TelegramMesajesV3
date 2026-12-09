@@ -91,6 +91,10 @@ class TelegramReplicator:
             r"(?<![@#])\bB\s+e+\s+n+\b": "Jose",
             r"(?<![@#])\bBen\b": "Jose",
             r"(?<![@#])\bStar\s*Trad(?:ings?|in|ers?)\b": "Jose",
+            r"(?<![@#])\bMcgarry\s*(?:and|&|y)?\s*Gunter\b": "Jose",
+            r"(?<![@#])\bMcgarry\b": "Jose",
+            r"(?<![@#])\bGunter\b": "Jose",
+            r"(?<![@#])\bLorax\b": "Jose",
             r"\bSezir\b": "@josejaqueoficial",
             r"\bsezir\b": "@josejaqueoficial",
             r":Addushi": ":jose",
@@ -1082,10 +1086,11 @@ class TelegramReplicator:
             if not configs:
                 return
             
-            # Filtrar configs por horario y por incoming_only (ignorar mensajes salientes como /start en bots)
+            # Filtrar configs por horario, tema de origen (foro) y incoming_only (ignorar mensajes salientes como /start en bots)
             valid_configs = [
                 c for c in configs
                 if self.is_in_schedule(c.get('schedule'))
+                and self._matches_source_topic(event.message, c)
                 and not (c.get('incoming_only') and getattr(event.message, 'out', False))
             ]
             
@@ -1112,6 +1117,7 @@ class TelegramReplicator:
                 c for c in configs
                 if c.get('edit_as_new')
                 and self.is_in_schedule(c.get('schedule'))
+                and self._matches_source_topic(event.message, c)
                 and not (c.get('incoming_only') and getattr(event.message, 'out', False))
             ]
             if edit_as_new_configs:
@@ -1792,6 +1798,24 @@ class TelegramReplicator:
         logger.warning("Gemini: Todos los modelos de IA fallaron o no están disponibles. Mensaje NO será traducido (grupos Gemini no usan Google Translate).")
         return None
 
+    def _get_message_topic_id(self, message: Message) -> int:
+        """Extrae el ID del tema (topic) de foro de un mensaje de Telethon, o 1 para General/sin reply_to."""
+        reply_to = getattr(message, 'reply_to', None)
+        if not reply_to:
+            return 1
+        if getattr(reply_to, 'forum_topic', False):
+            return getattr(reply_to, 'reply_to_top_id', None) or getattr(reply_to, 'reply_to_msg_id', None) or 1
+        return 1
+
+    def _matches_source_topic(self, message: Message, config: dict) -> bool:
+        """Verifica si el mensaje pertenece al tema de origen configurado (source_topic)."""
+        req_topic = config.get('source_topic')
+        if req_topic is None:
+            if config.get('source_topic_name'):
+                return False
+            return True
+        return self._get_message_topic_id(message) == req_topic
+
     def _is_video_message(self, message: Message) -> bool:
         """Determina si el mensaje contiene un video, nota de video o documento con formato de video."""
         if getattr(message, 'video', None) or getattr(message, 'video_note', None):
@@ -1835,6 +1859,9 @@ class TelegramReplicator:
 
     # --- PIPELINE ---
     async def process_message(self, message: Message, priority: int, configs: list):
+        configs = [c for c in (configs or []) if self._matches_source_topic(message, c)]
+        if not configs:
+            return
         source_id = str(message.chat_id)
         source_name = configs[0].get('name', 'Unknown') if configs else "Unknown"
         msg_id = message.id

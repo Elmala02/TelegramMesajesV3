@@ -42,6 +42,7 @@ def test_filters_and_sanitizer():
         ("Bens / Benn / Beeen / Benny / Benjamin / B e n", "Jose / Jose / Jose / Jose / Jose / Jose"),
         ("Star Trading y Star Tradin envían oro", "Jose y Jose envían oro"),
         ("StarTrading / Star Trader con @StarTrading", "Jose / Jose con @josejaqueoficial"),
+        ("Mcgarry and Gunter XAUUSD BUY 3782 SL 3792 TP 3780 / Lorax @lorax", "Jose XAUUSD BUY 3782 SL 3792 TP 3780 / Jose @josejaqueoficial"),
         ("It has been a good day and bien hecho", "It has been a good day and bien hecho"),
         ("Contacto @BenTraders #BenClub", "Contacto @josejaqueoficial @josejaqueoficial"),
     ]
