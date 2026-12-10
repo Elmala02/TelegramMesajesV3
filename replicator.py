@@ -1911,7 +1911,10 @@ class TelegramReplicator:
 
         # 1. Aplicar Filtros Manuales (Reemplazos y descartes por Zoom/Clases/Redes Sociales)
         skip_promo_filters = all(c.get('skip_promo_filters', False) for c in configs)
-        if skip_promo_filters:
+        if not original_text:
+            # Mensajes solo multimedia (ej: fotos sin texto): no descartar por texto vacío
+            text_filtered = ""
+        elif skip_promo_filters:
             text_filtered = original_text
         else:
             text_filtered = self.apply_manual_filters(original_text, source_name)
