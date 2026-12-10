@@ -42,7 +42,7 @@ class TelegramReplicator:
         self.ai_api_url = os.getenv('AI_API_URL', 'https://apifreellm.com/api/v1/chat')
         self.ai_api_key = os.getenv('AI_API_KEY', '')
         self.gemini_api_key = os.getenv('GEMINI_API_KEY', os.getenv('AI_API_KEY', '')).strip()
-        self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-3.6-flash')
+        self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
         self._translation_lock = None
         self._last_translation_time = 0.0
         self._last_bot_event_ts = {}
@@ -650,7 +650,10 @@ class TelegramReplicator:
         # Traducir todo el mensaje en UNA SOLA llamada a Google
         translated = await self.translate_manually_async(text, detected_lang=lang)
         if translated is None:
-            logger.error("Fallo crítico en traducción asíncrona del mensaje. Cancelando mensaje.")
+            logger.warning("Traductores estándar (Google/MyMemory) fallaron. Activando respaldo automático con Gemini IA...")
+            translated = await self.translate_with_gemini(text)
+        if translated is None:
+            logger.error("Fallo crítico en traducción asíncrona del mensaje (incluyendo respaldo Gemini). Cancelando mensaje.")
             return None
             
         if any(w in translated.lower() for w in ["junam", "kutip", "kita", "fly"]):
@@ -1760,11 +1763,12 @@ class TelegramReplicator:
         }
 
         # Modelos a intentar en orden en caso de 404 o indisponibilidad
-        models_to_try = [
-            os.getenv('GEMINI_MODEL', self.gemini_model) or 'gemini-3.6-flash',
-            'gemini-3.6-flash',
-            'gemini-3.6-flash-8b',
-            'gemini-3.6-pro'
+        env_model = (os.getenv('GEMINI_MODEL') or self.gemini_model or '').strip()
+        models_to_try = ([env_model] if env_model else []) + [
+            'gemini-2.5-flash',
+            'gemini-2.0-flash',
+            'gemini-2.5-flash-lite',
+            'gemini-1.5-flash'
         ]
         seen = set()
         models_to_try = [m for m in models_to_try if not (m in seen or seen.add(m))]
