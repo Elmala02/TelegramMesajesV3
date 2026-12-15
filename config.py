@@ -75,12 +75,14 @@ REPLICATION_MAP = {
         {"dest": -1003797962974, "topic": 9585, "name": "Mr Golden (Balance es ahora el nuevo Mr Golden)", "priority": 1, "allow_media": False},
         # {"dest": -1004457486115, "name": "BALANCE ÉLITE ⚖️👑", "priority": 1, "allow_media": False} # Pausado: Balance es ahora el nuevo Mr Golden
     ],
-    -1002096377970: [
-        {"dest": -1005635704425, "name": "MASTER TRADE⚡", "priority": 1, "allow_media": True}
-    ],
-    -1002851894907: [
-        {"dest": -1005760224527, "name": "GOLD VAULT 🏦🟡", "priority": 1, "allow_media": True}
-    ],
+    # DESCARTADO (dormido): MAK MASTERPIECE TRADERS es malo, tira por lo menos de 2 a 3 SL por semana.
+    # -1002096377970: [
+    #     {"dest": -1005635704425, "name": "MASTER TRADE⚡", "priority": 1, "allow_media": True}
+    # ],
+    # DESCARTADO (dormido): XAUUSD es malo, tira por lo menos de 2 a 3 SL por semana.
+    # -1002851894907: [
+    #     {"dest": -1005760224527, "name": "GOLD VAULT 🏦🟡", "priority": 1, "allow_media": True}
+    # ],
     -1003311896622: [
         {"dest": -1005791596852, "name": "NITRO FX 🔥📈", "priority": 1, "allow_media": False}
     ],
