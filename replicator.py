@@ -2057,7 +2057,8 @@ class TelegramReplicator:
                         message.chat_id, msg_id, sent_msg,
                         prefix=prefix, sent_text=text_to_send,
                         header=header or "",
-                        skip_promo_filters=config.get('skip_promo_filters', False)
+                        skip_promo_filters=config.get('skip_promo_filters', False),
+                        source_text=original_text
                     )
             except Exception as e:
                 logger.error(f"Pipeline: ERROR enviando Msg {msg_id} a {dest_id}: {e}")
@@ -2070,11 +2071,19 @@ class TelegramReplicator:
         if not mappings:
             return
 
-        logger.info(f"Edit: Detectada edición en Msg {msg_id} ({message.chat_id}). Procesando actualización...")
-
         original_text = self.normalize_text(message.text or "")
         if not original_text:
             return
+
+        # Telegram también emite MessageEdited por reacciones y vistas previas de enlaces, sin que el texto cambie.
+        # Se compara el texto ORIGINAL: retraducirlo puede dar otra redacción y editar la réplica sin motivo.
+        mappings = [m for m in mappings if m.get('source_text', '').strip() != original_text.strip()]
+        if not mappings:
+            logger.debug(f"Edit: Msg {msg_id} ({message.chat_id}) sin cambios en el texto original, evento ignorado.")
+            return
+
+        logger.info(f"Edit: Detectada edición en Msg {msg_id} ({message.chat_id}). Procesando actualización...")
+
         if self._contains_bot_commands(original_text):
             logger.info(f"Edit: Msg {msg_id} edición descartada por contener comandos de bot.")
             return
@@ -2144,6 +2153,7 @@ class TelegramReplicator:
                 # Protección anti-edición fantasma
                 previously_sent = mapping.get('sent_text', '')
                 if previously_sent and text_to_send.strip() == previously_sent.strip():
+                    mapping['source_text'] = original_text
                     logger.info(f"Edit: Msg {msg_id} en {dest_chat_id} - texto sin cambios reales, edición omitida.")
                     continue
                 
@@ -2152,6 +2162,8 @@ class TelegramReplicator:
                     replicated_msg_id,
                     text_to_send
                 )
+                mapping['source_text'] = original_text
+                mapping['sent_text'] = text_to_send
                 logger.info(f"Edit: SUCCESS - Msg {msg_id} actualizado en chat {dest_chat_id}.")
             except Exception as e:
                 logger.error(f"Edit: ERROR al actualizar Msg {msg_id} en {mapping.get('chat_id')}: {e}")

@@ -47,7 +47,7 @@ def save_cache():
         logger.error(f"❌ Error al guardar cache en JSON: {e}")
 
 
-def add_message(source_chat_id, original_id, replicated_msg_obj, prefix="", sent_text="", header="", skip_promo_filters=False):
+def add_message(source_chat_id, original_id, replicated_msg_obj, prefix="", sent_text="", header="", skip_promo_filters=False, source_text=""):
     """
     Agrega un mapeo de mensaje replicado al cache.
     source_chat_id es el chat de origen del mensaje original.
@@ -58,6 +58,8 @@ def add_message(source_chat_id, original_id, replicated_msg_obj, prefix="", sent
     para comparar en ediciones y evitar editar si el texto no cambió realmente.
     header y skip_promo_filters se guardan para que la edición respete la
     configuración del destino.
+    source_text es el texto ORIGINAL (sin traducir). Permite detectar las falsas
+    ediciones que Telegram emite por reacciones o vistas previas de enlaces.
     """
     key = _make_key(source_chat_id, original_id)
     _cache.setdefault(key, []).append({
@@ -68,6 +70,7 @@ def add_message(source_chat_id, original_id, replicated_msg_obj, prefix="", sent
         "sent_text": sent_text,
         "header": header or "",
         "skip_promo_filters": bool(skip_promo_filters),
+        "source_text": source_text or "",
     })
     # Nota: No guardamos el JSON aquí para mantener eficiencia.
 
