@@ -28,3 +28,9 @@ signal_state.json
 messages_cache.json
 git_status.txt
 git_remote.txt
+
+# Graphify
+graphify-out/
+
+# Imagenes temporales
+temp_img_*.jpg

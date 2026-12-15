@@ -21,7 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Crear archivos de log y base de datos vacíos si no existen para asegurar permisos correctos al montar volúmenes
-RUN touch bot_execution.log debug_replicator.log trading_signals.db
+RUN touch bot_execution.log trading_signals.db
 
 # Comando para ejecutar la aplicación
 CMD ["python", "main.py"]

@@ -149,9 +149,9 @@ Near term, the $5,090-$5,100 region will test upside momentum given recent highs
             
         print("PASÓ FILTRO DURO ✅")
         
-        # 2. AI Filter (Traducción y Formato)
-        print("Procesando con IA para traducción...")
-        final_text = await replicator.run_ai_filter(clean_text)
+        # 2. Traducción (Google/MyMemory con respaldo Gemini)
+        print("Procesando traducción...")
+        final_text = await replicator.smart_fragment_translation_async(clean_text)
         
         if not final_text:
             print("RESULTADO: ❌ RECHAZADO por la IA o Error de API (Usando manual como respaldo)\n")

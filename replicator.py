@@ -15,10 +15,10 @@ DetectorFactory.seed = 0
 from telethon import TelegramClient, events
 from telethon.tl.types import Message
 from config import PROMO_TRIGGERS
-from database import TradingDB
 import message_cache
 import qr_detector
 import face_detector
+import gemini_models
 
 # Configure logging
 logging.basicConfig(
@@ -42,9 +42,12 @@ class TelegramReplicator:
         self.ai_api_url = os.getenv('AI_API_URL', 'https://apifreellm.com/api/v1/chat')
         self.ai_api_key = os.getenv('AI_API_KEY', '')
         self.gemini_api_key = os.getenv('GEMINI_API_KEY', os.getenv('AI_API_KEY', '')).strip()
-        self.gemini_model = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+        self.gemini_model = os.getenv('GEMINI_MODEL', '')
         self._translation_lock = None
         self._last_translation_time = 0.0
+        # Pausa de Google/MyMemory cuando bloquean la IP del servidor (429/302): se salta directo a Gemini
+        self._std_cooldown_until = 0.0
+        self._last_gtx_status = None
         self._last_bot_event_ts = {}
         self._last_edit_as_new_dedupe = {}
 
@@ -107,23 +110,22 @@ class TelegramReplicator:
             r"\bKOTTA\b": "grande",
             r"\bkotta\b": "grande",
             r"fly lagi": "vuela de nuevo",
-            r"Jom": "Vamos a",
-            r"jom": "vamos a",
+            r"\bjom\b": "vamos a",
             r"clear half": "cerrar la mitad",
             r"Clear half": "Cerrar la mitad",
             r"44['’]s": "",
-            r"Nak": "",
+            r"\bnak\b": "",
             r"Alhamdullilah": "gracias a Dios",
             # --- DICCIONARIO MALAYO INTEGRADO ---
             # Pronombres y Partículas
             r"\baku\b": "yo", r"\bsaya\b": "yo", r"\bkau\b": "tú", r"\bengkau\b": "tú",
-            r"\bdia\b": "él", r"\bmereka\b": "ellos", r"\bkita\b": "nosotros", r"\bkami\b": "nosotros",
+            r"\bmereka\b": "ellos", r"\bkita\b": "nosotros", r"\bkami\b": "nosotros",
             r"\bkorang\b": "ustedes", r"\bdiorang\b": "ellos", r"\bnya\b": "su", r"\bpunya\b": "posesión",
             r"\blah\b": "", r"\bje\b": "solo", r"\bjer\b": "solo", r"\bkah\b": "", 
-            r"\bpun\b": "también", r"\bkan\b": "¿verdad?", r"\bni\b": "este", r"\btu\b": "ese",
+            r"\bpun\b": "también", r"\bkan\b": "¿verdad?",
             # Negación y Afirmación
             r"\btak\b": "no", r"\btk\b": "no", r"\btakde\b": "no hay", r"\bxde\b": "no hay", 
-            r"\btidak\b": "no", r"\bbukan\b": "no es", r"\bbetul\b": "correcto", r"\bya\b": "sí", 
+            r"\btidak\b": "no", r"\bbukan\b": "no es", r"\bbetul\b": "correcto", 
             r"\bye\b": "sí", r"\byup\b": "sí", r"\bbaik\b": "bien", r"\bboleh\b": "poder", 
             r"\bblh\b": "poder", r"\bok\b": "bien", r"\bokay\b": "bien",
             # Tiempo
@@ -356,8 +358,7 @@ class TelegramReplicator:
         final_text = text
         
         # Reemplazar 44fx por club 10 m
-        final_text = re.sub(r'44fx\.?', 'club 10 m', final_text, flags=re.IGNORECASE)
-        final_text = re.sub(r'77fx\.?', 'club 10 m', final_text, flags=re.IGNORECASE)
+        final_text = re.sub(r'#?(?:44|77)fx\.?', '👑CLUB 10M', final_text, flags=re.IGNORECASE)
         
         # Primero aplicamos los reemplazos de marcas específicas
         for pattern, replacement in self.manual_replacements.items():
@@ -382,8 +383,10 @@ class TelegramReplicator:
             "tl": "es",
             "dt": "t"
         }
+        self._last_gtx_status = None
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(url, params=params, data={"q": text})
+            self._last_gtx_status = response.status_code
             if response.status_code == 200:
                 data = response.json()
                 if data and isinstance(data, list) and data[0]:
@@ -441,7 +444,11 @@ class TelegramReplicator:
         if self._translation_lock is None:
             self._translation_lock = asyncio.Lock()
             
+        if time.time() < self._std_cooldown_until:
+            return None
+
         async with self._translation_lock:
+            rate_limited = 0
             # Control de ráfagas: mínimo 0.5s entre llamadas
             elapsed = time.time() - self._last_translation_time
             if elapsed < 0.5:
@@ -457,6 +464,8 @@ class TelegramReplicator:
             except Exception as e_gtx:
                 logger.warning(f"GoogleTranslate API directo fallo inicial: {e_gtx}. Pasando a traductor secundario.")
                 translated = None
+            if not translated and self._last_gtx_status in (302, 429):
+                rate_limited += 1
 
             # 2. Intentar deep_translator GoogleTranslator (secundario)
             if not translated or not isinstance(translated, str):
@@ -469,6 +478,8 @@ class TelegramReplicator:
                         translated = None
                 except Exception as e_gt:
                     logger.warning(f"GoogleTranslator fallo secundario: {e_gt}. Pasando a MyMemory.")
+                    if "too many requests" in str(e_gt).lower():
+                        rate_limited += 1
                     translated = None
             
             # 3. Intentar MyMemoryTranslator (terciario)
@@ -483,7 +494,13 @@ class TelegramReplicator:
                         translated = None
                 except Exception as e_mm:
                     logger.error(f"MyMemoryTranslator fallo también: {e_mm}")
+                    if "too many requests" in str(e_mm).lower():
+                        rate_limited += 1
                     translated = None
+
+            if not translated and rate_limited >= 3:
+                self._std_cooldown_until = time.time() + 600
+                logger.warning("Google y MyMemory bloquean por exceso de peticiones (429). Se pausan 10 min y se usa Gemini directamente.")
 
             self._last_translation_time = time.time()
             return translated
@@ -608,6 +625,10 @@ class TelegramReplicator:
                         logger.info(f"Traducción exitosa en intento {attempt + 1} después de reintentos.")
                     break
                 
+                # Si Google/MyMemory están bloqueados, reintentar no sirve: pasar directo al respaldo Gemini
+                if time.time() < self._std_cooldown_until:
+                    break
+
                 if attempt < max_retries:
                     delay = retry_delays[attempt]
                     logger.warning(f"Traducción fallida (intento {attempt + 1}/{max_retries + 1}). Reintentando en {delay}s...")
@@ -1720,8 +1741,10 @@ class TelegramReplicator:
     async def translate_with_gemini(self, text: str) -> str:
         """
         Traduce el texto usando la API oficial de Google Gemini con prompt especializado en Forex/Trading.
-        Prueba múltiples modelos de Gemini (1.5-flash, 2.0-flash) y si la API no responde, aplica fallback a los traductores secundarios (Google / MyMemory).
-        Retorna el texto traducido o None si la IA y los traductores de respaldo fallan.
+        Prueba los modelos de Gemini disponibles (detectados con ListModels; GEMINI_MODEL primero si está definido).
+        NO recurre a Google Translate ni MyMemory: retorna el texto traducido, o None si todos los modelos fallan.
+        - Grupos con use_gemini=True: si retorna None el mensaje se descarta (a propósito, Google traduce mal esos grupos).
+        - Grupos normales: se usa como respaldo desde smart_fragment_translation_async cuando Google y MyMemory fallan.
         """
         if not text:
             return ""
@@ -1762,25 +1785,16 @@ class TelegramReplicator:
             }
         }
 
-        # Modelos a intentar en orden en caso de 404 o indisponibilidad
-        env_model = (os.getenv('GEMINI_MODEL') or self.gemini_model or '').strip()
-        models_to_try = ([env_model] if env_model else []) + [
-            'gemini-2.5-flash',
-            'gemini-2.0-flash',
-            'gemini-2.5-flash-lite',
-            'gemini-1.5-flash'
-        ]
-        seen = set()
-        models_to_try = [m for m in models_to_try if not (m in seen or seen.add(m))]
-
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
+                # Modelos disponibles detectados automáticamente (GEMINI_MODEL primero si está definido)
+                models_to_try = await gemini_models.get_models(client, gemini_key)
                 for model in models_to_try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                     try:
                         response = await client.post(
                             url,
-                            headers={"Content-Type": "application/json"},
+                            headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
                             json=payload
                         )
                         if response.status_code == 200:
@@ -1792,13 +1806,13 @@ class TelegramReplicator:
                                     logger.info(f"Gemini ({model}): Traducción IA completada exitosamente.")
                                     return self.apply_spanish_terms(gemini_text)
                         else:
-                            logger.warning(f"Gemini API model '{model}' devolvió status {response.status_code}. Intentando modelo de reserva...")
-                            logger.warning(f"Respuesta de Gemini: {response.text}")
+                            logger.warning(f"Gemini API model '{model}' devolvió status {response.status_code}: {response.text[:200]!r}. Intentando modelo de reserva...")
                     except Exception as e_mod:
                         logger.warning(f"Excepción consultando Gemini modelo '{model}': {e_mod}")
         except Exception as e:
             logger.error(f"Gemini Exception durante traducción: {e}.")
 
+        gemini_models.invalidate()
         logger.warning("Gemini: Todos los modelos de IA fallaron o no están disponibles. Mensaje NO será traducido (grupos Gemini no usan Google Translate).")
         return None
 
@@ -1892,7 +1906,7 @@ class TelegramReplicator:
 
         # 0.1 CONTROL DE QR CODES Y ROSTROS HUMANOS (IA / OPENCV)
         if message.photo:
-            temp_path = f"temp_img_{msg_id}.jpg"
+            temp_path = f"temp_img_{abs(int(message.chat_id or 0))}_{msg_id}.jpg"
             try:
                 await message.download_media(file=temp_path)
                 if qr_detector.tiene_qr(temp_path):
@@ -2039,29 +2053,39 @@ class TelegramReplicator:
                 
                 # Guardar en cache para soporte de ediciones posteriores (solo si NO es edit_as_new)
                 if not config.get('edit_as_new', False):
-                    message_cache.add_message(msg_id, sent_msg, prefix=prefix, sent_text=text_to_send)
+                    message_cache.add_message(
+                        message.chat_id, msg_id, sent_msg,
+                        prefix=prefix, sent_text=text_to_send,
+                        header=header or "",
+                        skip_promo_filters=config.get('skip_promo_filters', False)
+                    )
             except Exception as e:
                 logger.error(f"Pipeline: ERROR enviando Msg {msg_id} a {dest_id}: {e}")
 
     async def handle_message_edit(self, message: Message):
         """Maneja el evento de edición de un mensaje original usando el cache."""
         msg_id = message.id
-        mappings = message_cache.get_message(msg_id)
-        
+        mappings = message_cache.get_message(message.chat_id, msg_id)
+
         if not mappings:
             return
 
-        logger.info(f"Edit: Detectada edición en Msg {msg_id}. Procesando actualización...")
-        
+        logger.info(f"Edit: Detectada edición en Msg {msg_id} ({message.chat_id}). Procesando actualización...")
+
         original_text = self.normalize_text(message.text or "")
+        if not original_text:
+            return
         if self._contains_bot_commands(original_text):
             logger.info(f"Edit: Msg {msg_id} edición descartada por contener comandos de bot.")
             return
-        
-        # Reprocesar el texto a través del pipeline de filtros
-        text_filtered = self.apply_manual_filters(original_text)
-        if not text_filtered:
-            return
+
+        # Reprocesar el texto a través del pipeline de filtros (respetando skip_promo_filters del destino)
+        if all(m.get('skip_promo_filters', False) for m in mappings):
+            text_filtered = original_text
+        else:
+            text_filtered = self.apply_manual_filters(original_text)
+            if not text_filtered:
+                return
 
         # Precomputar traducciones necesarias según motores de los destinos mapeados
         has_gemini_edit = any(self.is_gemini_dest_id(m.get("chat_id")) for m in mappings)
@@ -2102,7 +2126,10 @@ class TelegramReplicator:
                     continue
 
                 # Descarte de seguridad post-traducción en ediciones
-                if final_text:
+                if final_text and self._contains_bot_commands(final_text):
+                    logger.info(f"Edit: Msg {msg_id} edición descartada tras traducción por contener comandos de bot.")
+                    continue
+                if final_text and not mapping.get('skip_promo_filters', False):
                     prohibited_reason = self._contains_prohibited_promo_terms(final_text)
                     if prohibited_reason:
                         logger.info(f"Edit: Msg {msg_id} edición descartada tras traducción por contener términos prohibidos ({prohibited_reason}).")
