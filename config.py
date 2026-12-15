@@ -92,11 +92,12 @@ REPLICATION_MAP = {
     ],
     -1002385852838: [
         {
-            "dest": -5741066435,
+            "dest": -1005741066435,
             "name": "OMEGA GOLD 🪙🔥",
             "priority": 1,
             "allow_media": True,
             "allow_video": False,
+            "source_topic": 8,  # Tema "Mcgarry and Gunter VIP" (web.telegram.org/a/#-1002385852838_8)
             "source_topic_name": "Mcgarry and Gunter VIP"
         }
     ]
