@@ -102,6 +102,10 @@ REPLICATION_MAP = {
             "source_topic": 8,  # Tema "Mcgarry and Gunter VIP" (web.telegram.org/a/#-1002385852838_8)
             "source_topic_name": "Mcgarry and Gunter VIP"
         }
+    ],
+    # TRADING CENTRAL FX -> IRON TRADE CENTRAL (NO MEDIA)
+    -1001663249471: [
+        {"dest": -1005709954221, "name": "IRON TRADE CENTRAL 🛡️🔥", "priority": 1, "allow_media": False}
     ]
 }
 
