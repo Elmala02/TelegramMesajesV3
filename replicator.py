@@ -357,6 +357,14 @@ class TelegramReplicator:
         # 4. REEMPLAZOS ESPECÍFICOS
         final_text = text
         
+        # Un arroba seguido SOLO de números y signos de precio es una ENTRADA (ej: "Buy Gold @3704.5-3694.5"):
+        # se quita el arroba y se conserva el precio. Debe tener 3+ dígitos o decimales, y ninguna letra:
+        # "@44club" o "@44 club" son nombres y los tratan las reglas de abajo.
+        final_text = re.sub(
+            r'(?<!\w)@(?=(?:\d{3}|\d+[.,]\d)[\d.,/>\-–—]*(?![\w.,/>\-–—]))',
+            '', final_text
+        )
+
         # Reemplazar 44fx por club 10 m
         final_text = re.sub(r'#?(?:44|77)fx\.?', '👑CLUB 10M', final_text, flags=re.IGNORECASE)
         
@@ -1854,6 +1862,12 @@ class TelegramReplicator:
             return "VIP OPEN, cupos, slots o tragamonedas"
         if re.search(r'\b(MIEMBRO|MIEMBROS|MEMBRES[IÍ]A|MEMBRES[IÍ]AS|MEMBER|MEMBERS|MEMBERSHIP)\b', text_upper):
             return "miembros o membresías"
+        # "Money/risk management" suele traducirse como "administración del dinero/riesgo": es un consejo
+        # habitual dentro de las señales, no publicidad. Solo se ignora esa palabra; el resto se sigue revisando.
+        text_upper = re.sub(
+            r'\bADMINISTRA(?:CI[ÓO]N|R)\b(?=(?:\s+\w+){0,3}\s+(?:DINERO|RIESGOS?|MONETARIA)\b)',
+            '', text_upper
+        )
         if re.search(
             r'\b(SERVICIO|SERVICIOS|SERVISIO|SERVISIOS|'
             r'ADMINISTRACI[ÓO]N|ADMINISTRACIONES|ADMINISTRAR|ADMINISTRADOR|ADMINISTRADORES|'
