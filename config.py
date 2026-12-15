@@ -104,7 +104,7 @@ REPLICATION_MAP = {
         }
     ],
     # TRADING CENTRAL FX -> IRON TRADE CENTRAL (NO MEDIA)
-    -1001663249471: [
+    -1002439412709: [
         {"dest": -1005709954221, "name": "IRON TRADE CENTRAL 🛡️🔥", "priority": 1, "allow_media": False}
     ]
 }
