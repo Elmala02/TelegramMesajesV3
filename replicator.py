@@ -292,8 +292,10 @@ class TelegramReplicator:
         # Si es una señal (contiene parámetros de entrada/TP/SL/BUY/SELL/XAUUSD), se protege contra descartes por palabras clave generales.
         signal_keywords = ["SIGNAL:", "ENTRY:", "TAKE PROFIT", "STOP LOSS", "BUY LIMIT", "SELL LIMIT", "BUY STOP", "SELL STOP"]
         signal_terms = ["BUY", "SELL", "ENTRY", "TP", "SL", "SIGNAL"]
-        has_signal_format = ("XAUUSD" in text_upper or "GOLD" in text_upper) and any(re.search(rf'\b{re.escape(st)}\b', text_upper) for st in signal_terms)
-        is_explicit_signal = has_signal_format or any(sk in text_upper for sk in signal_keywords)
+        # Se ignoran usuarios y enlaces: "@GoldTraderSunny" contiene GOLD pero no convierte el mensaje en una señal
+        signal_text = re.sub(r'@[A-Z]\w*|(?:HTTPS?://|T\.ME/)\S+', ' ', text_upper)
+        has_signal_format = ("XAUUSD" in signal_text or "GOLD" in signal_text) and any(re.search(rf'\b{re.escape(st)}\b', signal_text) for st in signal_terms)
+        is_explicit_signal = has_signal_format or any(sk in signal_text for sk in signal_keywords)
         
         # 0. DESCARTE: Concurso / Sitio Web / Website
         if "CONCURSO" in text_upper or "CONTEST" in text_upper or "GIVEAWAY" in text_upper or "RAFFLE" in text_upper or "SWEEPSTAKE" in text_upper or "SWEEPSTAKES" in text_upper or "COMPETITION" in text_upper or "SITIO WEB" in text_upper or "WEBSITE" in text_upper or "WEB SITE" in text_upper or "WEB-SITE" in text_upper or "SITE-WEB" in text_upper:
@@ -315,6 +317,18 @@ class TelegramReplicator:
         if prohibited_reason:
             logger.info(f"Filtro: Mensaje descartado por contener palabras no permitidas ({prohibited_reason}).")
             return None
+
+        # 1.2 DESCARTE: VIP (invitaciones al VIP). Solo pasa si trae una señal real: BUY/SELL junto con un precio
+        # de entrada, SL o TP. Que el texto mencione GOLD, ENTRY o TP no basta.
+        if re.search(r'(?<![A-Z0-9])V[.\s-]?I[.\s-]?P(?![A-Z0-9])', text_upper):
+            has_direction = re.search(r'\b(?:BUY|SELL)\b', signal_text)
+            has_price_level = re.search(
+                r'\b(?:BUY|SELL|ENTRY|SL|STOP\s*LOSS|TP\d{0,2}|TAKE\s*PROFIT(?:\s*\d)?)\b[^\d\n$]{0,25}(?:\d{3,}|\d+[.,]\d{2,})',
+                signal_text
+            )
+            if not (has_direction and has_price_level):
+                logger.info(f"Filtro: Mensaje descartado por mencionar VIP sin ser una señal ({source_name}).")
+                return None
 
         # Si es una señal de trading explícita, OMITIR los descartes de reuniones/VIP/redes sociales
         if not is_explicit_signal:
