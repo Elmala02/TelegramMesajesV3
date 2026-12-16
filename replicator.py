@@ -1814,8 +1814,12 @@ class TelegramReplicator:
         return False
 
     def is_face_detection_enabled(self, source_id, configs: list) -> bool:
-        """Verifica si la detección de rostros está habilitada exclusivamente para los grupos autorizados (-1004438757585 y -1004308389038)."""
+        """
+        Verifica si se deben bloquear rostros: por grupo (lista de abajo) o con "enable_face_detection": True en la ruta.
+        Mcgarry está por ID de ORIGEN: sus fotos se revisan siempre, aunque cambie el grupo de destino.
+        """
         allowed_ids = {
+            -1002385852838, 2385852838, -2385852838,  # Origen Mcgarry and Gunter (hoy OMEGA GOLD)
             -1004438757585, 4438757585, -4438757585,
             -1004308389038, 4308389038, -4308389038
         }
@@ -2048,7 +2052,12 @@ class TelegramReplicator:
             return
 
         # 0.1 CONTROL DE QR CODES Y ROSTROS HUMANOS (IA / OPENCV)
-        if message.photo:
+        check_faces = self.is_face_detection_enabled(source_id, configs)
+        # Las imágenes enviadas "como archivo" no son message.photo: se revisan también en los grupos con control de rostros
+        mime_type = getattr(getattr(message, 'document', None), 'mime_type', None) or ""
+        is_image_file = check_faces and mime_type.startswith('image/')
+        drop_image = False
+        if message.photo or is_image_file:
             temp_path = f"temp_img_{abs(int(message.chat_id or 0))}_{msg_id}.jpg"
             try:
                 await message.download_media(file=temp_path)
@@ -2056,14 +2065,19 @@ class TelegramReplicator:
                     logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - QR detectado en la imagen.")
                     return # 🔥 BLOQUEA EL MENSAJE
 
-                # Detección de rostros SOLO habilitada para los grupos autorizados (-1004438757585 y -1004308389038)
-                if self.is_face_detection_enabled(source_id, configs):
+                # Detección de rostros SOLO en las rutas habilitadas (ver is_face_detection_enabled)
+                if check_faces:
                     gemini_key = (os.getenv('GEMINI_API_KEY') or self.gemini_api_key or "").strip()
-                    if await face_detector.tiene_rostro_async(temp_path, gemini_key=gemini_key):
+                    has_face = await face_detector.tiene_rostro_async(temp_path, gemini_key=gemini_key)
+                    if has_face is None:
+                        drop_image = True
+                        logger.warning(f"Pipeline: Msg {msg_id}: no se pudo revisar si hay rostros. Se envía sin la imagen.")
+                    if has_face:
                         logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - Rostro humano detectado en la imagen por IA / Visión (Grupo restringido).")
                         return # 🔥 BLOQUEA EL MENSAJE
             except Exception as e:
                 logger.error(f"Error procesando análisis de imagen en Msg {msg_id}: {e}")
+                drop_image = check_faces  # Sin revisión no se arriesga a filtrar un rostro
             finally:
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
@@ -2178,7 +2192,7 @@ class TelegramReplicator:
             # Comprobar restricciones multimedia (ej: allow_media=True pero allow_video=False)
             allow_video = config.get('allow_video', True)
             media_allowed_for_dest = allow_media and not (is_video and allow_video is False)
-            file_to_send = message.media if media_allowed_for_dest else None
+            file_to_send = message.media if media_allowed_for_dest and not drop_image else None
 
             # Si el destino no permite este archivo multimedia y el mensaje es solo media (sin texto), saltar
             if not text_to_send and not file_to_send:

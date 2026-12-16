@@ -9,4 +9,4 @@ jinja2
 emoji
 deep_translator
 langdetect
-opencv-python-headless
+opencv-python-headless>=4.10,<5

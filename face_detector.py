@@ -1,5 +1,6 @@
 import cv2
 import os
+import re
 import logging
 import httpx
 import gemini_models
@@ -19,17 +20,18 @@ except Exception as e:
     face_cascade = None
     profile_cascade = None
 
-def detect_face_opencv(ruta_imagen: str) -> bool:
+def detect_face_opencv(ruta_imagen: str):
     """
     Detecta rostros humanos en la imagen usando OpenCV (frontal y perfil).
+    Devuelve True/False, o None si no se pudo revisar.
     """
-    if not os.path.exists(ruta_imagen):
-        return False
-        
+    if not os.path.exists(ruta_imagen) or face_cascade is None or face_cascade.empty():
+        return None
+
     try:
         img = cv2.imread(ruta_imagen)
         if img is None:
-            return False
+            return None
 
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         gray = cv2.equalizeHist(gray)
@@ -60,15 +62,17 @@ def detect_face_opencv(ruta_imagen: str) -> bool:
 
     except Exception as e:
         logger.error(f"Excepción en detección OpenCV de rostros en {ruta_imagen}: {e}")
+        return None
 
     return False
 
-async def detect_face_gemini(ruta_imagen: str, gemini_key: str) -> bool:
+async def detect_face_gemini(ruta_imagen: str, gemini_key: str):
     """
     Usa la API de Google Gemini Vision para detectar si hay caras/rostros humanos en la imagen.
+    Devuelve True/False, o None si ningún modelo dio una respuesta clara.
     """
     if not gemini_key or not os.path.exists(ruta_imagen):
-        return False
+        return None
 
     try:
         with open(ruta_imagen, "rb") as f:
@@ -96,7 +100,7 @@ async def detect_face_gemini(ruta_imagen: str, gemini_key: str) -> bool:
             ],
             "generationConfig": {
                 "temperature": 0.0,
-                "maxOutputTokens": 10
+                "maxOutputTokens": 1024  # Los modelos que "piensan" gastan tokens antes de responder SI/NO
             }
         }
 
@@ -110,34 +114,31 @@ async def detect_face_gemini(ruta_imagen: str, gemini_key: str) -> bool:
                         data = resp.json()
                         candidates = data.get('candidates', [])
                         if candidates and 'content' in candidates[0] and 'parts' in candidates[0]['content']:
-                            text_res = candidates[0]['content']['parts'][0]['text'].strip().upper()
-                            if "SI" in text_res or "SÍ" in text_res or "YES" in text_res:
+                            text_res = candidates[0]['content']['parts'][0].get('text', '').strip().upper()
+                            if re.match(r'\W*(SI|SÍ|YES)\b', text_res):
                                 logger.info(f"Gemini IA Visión ({model}): Rostro humano detectado en la imagen.")
                                 return True
-                            else:
+                            if re.match(r'\W*NO\b', text_res):
                                 return False
+                    logger.warning(f"Gemini Visión '{model}' sin respuesta clara (status {resp.status_code}). Probando otro modelo...")
                 except Exception as e_mod:
                     logger.warning(f"Excepción verificando rostro con Gemini modelo '{model}': {e_mod}")
     except Exception as e:
         logger.warning(f"Excepción en detección Gemini IA Visión de rostros: {e}")
 
-    return False
+    return None
 
-async def tiene_rostro_async(ruta_imagen: str, gemini_key: str = None) -> bool:
+async def tiene_rostro_async(ruta_imagen: str, gemini_key: str = None):
     """
-    Verifica si la imagen contiene un rostro humano usando OpenCV local y Gemini Vision IA si está disponible.
+    Verifica si la imagen contiene un rostro humano. Devuelve True/False, o None si no se pudo revisar.
+    Decide Gemini Vision; OpenCV solo actúa si Gemini no responde, porque a veces confunde gráficos con rostros.
     """
-    # 1. Detección rápida local con OpenCV
-    if detect_face_opencv(ruta_imagen):
-        return True
-
-    # 2. Detección por IA Visión con Gemini (si hay API Key disponible)
-    if gemini_key:
-        if await detect_face_gemini(ruta_imagen, gemini_key):
-            return True
-
-    return False
+    resultado = await detect_face_gemini(ruta_imagen, gemini_key)
+    if resultado is None:
+        logger.warning("Rostros: Gemini no respondió, se revisa la imagen con OpenCV.")
+        resultado = detect_face_opencv(ruta_imagen)
+    return resultado
 
 def tiene_rostro(ruta_imagen: str) -> bool:
     """Versión síncrona usando OpenCV local."""
-    return detect_face_opencv(ruta_imagen)
+    return bool(detect_face_opencv(ruta_imagen))
