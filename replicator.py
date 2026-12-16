@@ -52,6 +52,10 @@ class TelegramReplicator:
         self._last_edit_as_new_dedupe = {}
         # Mensajes nuevos ya vistos (por ID y por texto) para no replicar duplicados: {clave: timestamp}
         self._seen_new_messages = {}
+        # Chats de bots con un ciclo de refresh en curso: sus eventos se ignoran porque el ciclo envía el resultado final
+        self._refreshing_chats = set()
+        self._last_start_sent_ts = {}
+        self._last_panel_text = {}
 
         # Diccionario de reemplazos manuales específicos
         self.manual_replacements = {
@@ -897,7 +901,8 @@ class TelegramReplicator:
 
         min_conf = config.get('min_direction_confidence')
         if min_conf is not None:
-            conf_m = re.search(r'(?:Direction\s*Confidence|Confianza\s*en\s*la\s*direcci[óo]n)[:\s]*(\d+)', text, re.I)
+            # El valor suele venir en negrita ("Direction Confidence: **75%**"): se aceptan * y _ antes del número
+            conf_m = re.search(r'(?:Direction\s*Confidence|Confianza\s*en\s*la\s*direcci[óo]n)[:\s*_]*(\d+)', text, re.I)
             if not conf_m:
                 return False, "No se detectó porcentaje de 'Direction Confidence'"
             conf_val = int(conf_m.group(1))
@@ -920,25 +925,91 @@ class TelegramReplicator:
     async def _trigger_refresh_once(self, source_key, refresh_cfgs, reason="Auto-Refresh", override_tf=None):
         """Hace clic en el botón REFRESH del último mensaje del bot (asegurando activo y temporalidad) y garantiza envío."""
         source_name = refresh_cfgs[0].get('name', str(source_key))
-        btn_keyword = str(refresh_cfgs[0].get('refresh_button_text', 'REFRESH')).upper()
 
         valid_configs = [c for c in refresh_cfgs if self.is_in_schedule(c.get('schedule'))]
         if not valid_configs:
             logger.info(f"{reason} ({source_name}): Fuera de horario configurado, omitiendo ciclo.")
             return
 
-        target_msg = None
-        async for msg in self.client.iter_messages(source_key, limit=15):
-            if msg.out or not msg.buttons:
-                continue
-            target_msg = msg
-            break
-
-        if not target_msg:
-            logger.warning(
-                f"{reason} ({source_name}): No se encontró mensaje reciente con botones interactivos."
-            )
+        chat_key = str(source_key)
+        if chat_key in self._refreshing_chats:
+            logger.info(f"{reason} ({source_name}): Ya hay una consulta en curso, se omite.")
             return
+        self._refreshing_chats.add(chat_key)
+        chat_id = None
+        try:
+            chat_id = await self.client.get_peer_id(source_key)
+            self._refreshing_chats.add(str(chat_id))
+
+            panel = await self._find_bot_panel(source_key)
+            result = None
+            if panel:
+                result = await self._refresh_panel(source_key, panel, refresh_cfgs, reason, override_tf)
+            else:
+                logger.warning(f"{reason} ({source_name}): No se encontró mensaje reciente con botones interactivos.")
+
+            # Los paneles antiguos dejan de responder: /start hace que el bot envíe uno nuevo
+            if result is None:
+                panel = await self._request_new_panel(source_key, reason, source_name)
+                if panel:
+                    result = await self._refresh_panel(source_key, panel, refresh_cfgs, reason, override_tf)
+                    # El panel recién enviado ya trae una señal fresca aunque sus botones no contesten
+                    if result is None and "XAU" in (panel.text or "").upper():
+                        result = panel
+
+            if result is None or not (result.text or "").strip():
+                logger.warning(f"{reason} ({source_name}): El bot no entregó una señal actualizada en esta consulta.")
+                return
+
+            logger.info(f"{reason} ({source_name}): Panel actualizado (Msg {result.id}): {result.text.strip().splitlines()[0][:80]}")
+            if result.text == self._last_panel_text.get(chat_key) and not reason.startswith("Manual"):
+                logger.info(f"{reason} ({source_name}): La señal es idéntica a la última revisada, no se repite.")
+                return
+            self._last_panel_text[chat_key] = result.text
+            priority = valid_configs[0].get('priority', 99)
+            await self.process_message(result, priority, valid_configs)
+        finally:
+            self._refreshing_chats.discard(chat_key)
+            self._refreshing_chats.discard(str(chat_id))
+
+    START_COOLDOWN = 600  # segundos mínimos entre dos /start al mismo bot
+
+    async def _find_bot_panel(self, source_key, min_id=0):
+        """Devuelve el mensaje más reciente del bot que tenga botones (el panel), o None."""
+        async for msg in self.client.iter_messages(source_key, limit=15):
+            if msg.id > min_id and not msg.out and msg.buttons:
+                return msg
+        return None
+
+    async def _request_new_panel(self, source_key, reason, source_name):
+        """Envía /start al bot y espera el panel nuevo. Devuelve None si no llega."""
+        now = time.time()
+        if now - self._last_start_sent_ts.get(str(source_key), 0.0) < self.START_COOLDOWN:
+            logger.info(f"{reason} ({source_name}): Ya se envió /start hace poco, se espera a la próxima consulta.")
+            return None
+        self._last_start_sent_ts[str(source_key)] = now
+        logger.info(f"{reason} ({source_name}): El panel no responde. Enviando /start para pedir uno nuevo...")
+        try:
+            sent = await self.client.send_message(source_key, '/start')
+        except Exception as e_start:
+            logger.error(f"{reason} ({source_name}): No se pudo enviar /start: {e_start}")
+            return None
+        for _ in range(10):
+            await asyncio.sleep(2)
+            panel = await self._find_bot_panel(source_key, min_id=sent.id)
+            if panel and not self._is_loading_placeholder(panel.text or ""):
+                logger.info(f"{reason} ({source_name}): Panel nuevo recibido (Msg {panel.id}).")
+                return panel
+        logger.warning(f"{reason} ({source_name}): El bot no respondió a /start.")
+        return None
+
+    async def _refresh_panel(self, source_key, target_msg, refresh_cfgs, reason, override_tf=None):
+        """
+        Selecciona activo y temporalidad en el panel, pulsa REFRESH y devuelve el mensaje con la señal actualizada.
+        Devuelve None si el panel no reaccionó.
+        """
+        source_name = refresh_cfgs[0].get('name', str(source_key))
+        btn_keyword = str(refresh_cfgs[0].get('refresh_button_text', 'REFRESH')).upper()
 
         # 1. Asegurar Activo (ej: XAUUSD / GOLD) si está configurado
         target_asset = refresh_cfgs[0].get('target_asset_button')
@@ -988,34 +1059,37 @@ class TelegramReplicator:
 
         if not coords_refresh:
             logger.warning(f"{reason} ({source_name}): No se encontró botón '{btn_keyword}' tras verificar opciones.")
-            return
+            return None
 
-        ts_before = time.time()
+        state_before = (target_msg.text, target_msg.edit_date)
         logger.info(
             f"{reason} ({source_name}): Haciendo clic en botón '{coords_refresh[2]}' del Msg {target_msg.id}..."
         )
+        answer = None
         try:
-            await target_msg.click(coords_refresh[0], coords_refresh[1])
+            # click() devuelve None si el bot no contesta en ~15s
+            answer = await target_msg.click(coords_refresh[0], coords_refresh[1])
         except Exception as e_click:
             logger.warning(f"{reason} ({source_name}): Aviso al hacer clic en '{btn_keyword}': {e_click}")
 
-        # Esperar a que el bot termine de calcular y edite o envíe el mensaje (7s)
-        await asyncio.sleep(7)
-
-        # Buscar si envió un mensaje nuevo o si editó el mensaje actual
-        latest_msgs = await self.client.get_messages(source_key, limit=3)
-        msg_to_send = None
-        for m in (latest_msgs or []):
-            if not getattr(m, 'out', False) and not self._is_loading_placeholder(m.text or ""):
-                msg_to_send = m
+        # Esperar a que el bot edite ESTE panel o envíe uno nuevo. Otros mensajes del bot (avisos, fotos) no cuentan.
+        for _ in range(8):
+            await asyncio.sleep(2.5)
+            newer = await self._find_bot_panel(source_key, min_id=target_msg.id)
+            if newer and not self._is_loading_placeholder(newer.text or ""):
+                return newer
+            fresh = await self.client.get_messages(source_key, ids=target_msg.id)
+            if not fresh or self._is_loading_placeholder(fresh.text or ""):
+                continue
+            if (fresh.text, fresh.edit_date) != state_before:
+                return fresh
+            if answer is None:
                 break
-        if not msg_to_send:
-            fresh_msg = await self.client.get_messages(source_key, ids=target_msg.id)
-            msg_to_send = fresh_msg if fresh_msg else target_msg
-
-        if msg_to_send and not self._is_loading_placeholder(msg_to_send.text or ""):
-            priority = valid_configs[0].get('priority', 99)
-            await self.process_message(msg_to_send, priority, valid_configs)
+        if answer is None:
+            logger.warning(f"{reason} ({source_name}): El panel Msg {target_msg.id} no respondió al botón.")
+            return None
+        # El bot contestó pero sin cambios: la señal del panel sigue siendo la vigente
+        return await self.client.get_messages(source_key, ids=target_msg.id)
 
     async def _timeframe_cycle_loop(self, source_key, cycle_cfgs):
         """Ejecuta el ciclo de temporalidades (:00 -> H1, :15 -> M15, :30 -> M30, :45 -> M15) sincronizado al reloj."""
@@ -1161,6 +1235,8 @@ class TelegramReplicator:
 
             if event.chat_id not in resolved_int_sources and not unresolved_str_sources:
                 return
+            if str(event.chat_id) in self._refreshing_chats:
+                return
 
             configs = await self._get_configs_for_event(event)
             if not configs:
@@ -1190,6 +1266,8 @@ class TelegramReplicator:
         @self.client.on(events.MessageEdited())
         async def edit_handler(event):
             if event.chat_id not in resolved_int_sources and not unresolved_str_sources:
+                return
+            if str(event.chat_id) in self._refreshing_chats:
                 return
 
             configs = await self._get_configs_for_event(event)
