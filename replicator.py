@@ -8,6 +8,7 @@ import asyncio
 from datetime import datetime, timedelta
 import pytz
 import httpx
+import difflib
 import emoji
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 from langdetect import detect, DetectorFactory
@@ -29,6 +30,9 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+# Hora de arranque del proceso: lo publicado mientras el bot se reiniciaba se recupera desde un poco antes
+PROCESS_START_TS = time.time()
 
 class TelegramReplicator:
     def __init__(self, client: TelegramClient, replication_map):
@@ -394,7 +398,8 @@ class TelegramReplicator:
             
         # 4. REEMPLAZOS GENERALES (# y @)
         # - si hay un # se cambia por @josejaqueoficial
-        final_text = re.sub(r'#\S+', '@josejaqueoficial', final_text)
+        #   (excepto numeraciones como "TP #1:", que no son hashtags)
+        final_text = re.sub(r'#(?!(?:10|\d)(?![\w-]))\S+', '@josejaqueoficial', final_text)
         
         # - si hay algún arroba debe ser cambiado por @josejaqueoficial
         # (Esto captura cualquier mención que no haya sido procesada arriba)
@@ -1181,6 +1186,68 @@ class TelegramReplicator:
             except Exception as e:
                 logger.error(f"Auto-Refresh ({source_name}): Error en ciclo automático: {e}")
 
+    RECOVERY_MARGIN = 180  # segundos antes del arranque que se revisan
+
+    async def _recover_missed_messages(self):
+        """Busca en cada origen los mensajes publicados mientras el bot se reiniciaba y envía los que falten."""
+        since = PROCESS_START_TS - self.RECOVERY_MARGIN
+        recovered, reviewed = 0, set()
+        logger.info("Recuperación: revisando mensajes publicados durante el reinicio...")
+        for source_key, cfgs in list(self.replication_map.items()):
+            cfg_list = cfgs if isinstance(cfgs, list) else [cfgs]
+            # Los bots interactivos (NeuralTrade) tienen su propio ciclo de consulta
+            cfg_list = [c for c in cfg_list if not (c.get('edit_as_new') or c.get('timeframe_cycle') or c.get('auto_refresh_minutes'))]
+            if not cfg_list or id(cfgs) in reviewed:
+                continue
+            reviewed.add(id(cfgs))
+            try:
+                pending = []
+                async for msg in self.client.iter_messages(source_key, limit=40):
+                    if msg.date.timestamp() < since:
+                        break
+                    pending.append(msg)
+                for msg in reversed(pending):
+                    valid = [
+                        c for c in cfg_list
+                        if self.is_in_schedule(c.get('schedule'))
+                        and self._matches_source_topic(msg, c)
+                        and not (c.get('incoming_only') and getattr(msg, 'out', False))
+                    ]
+                    valid = self._drop_duplicates(msg, valid) if valid else []
+                    if valid:
+                        recovered += 1
+                        await self.process_message(msg, valid[0].get('priority', 99), valid, recovering=True)
+            except Exception as e:
+                logger.warning(f"Recuperación: no se pudo revisar {source_key}: {e}")
+            await asyncio.sleep(0.5)
+        logger.info(f"Recuperación: terminada. {recovered} mensajes revisados.")
+
+    async def _already_in_destination(self, dest_id, topic_id, text, source_msg) -> bool:
+        """Comprueba si el destino ya recibió este mensaje antes del reinicio (compara texto y cifras)."""
+        def clean(t):
+            return re.sub(r'[*_`\s]+', ' ', t or '').strip().lower()
+
+        target = clean(text)
+        digits = re.sub(r'\D', '', target)
+        source_ts = source_msg.date.timestamp()
+        kwargs = {"reply_to": topic_id} if topic_id else {}
+        async for sent in self.client.iter_messages(dest_id, limit=60, **kwargs):
+            sent_ts = sent.date.timestamp()
+            if sent_ts < source_ts - 5:
+                break
+            other = clean(sent.text)
+            if not target:
+                # Solo multimedia: se da por enviada si el destino recibió otra sin texto en el mismo momento
+                if not other and sent.media and sent_ts - source_ts < 20:
+                    return True
+                continue
+            # Las cifras deben coincidir ("+80 pips" no es "+100 pips"); la redacción puede variar al traducir
+            if re.sub(r'\D', '', other) != digits:
+                continue
+            if len(digits) >= 8 or difflib.SequenceMatcher(None, target, other).ratio() >= 0.7:
+                return True
+        return False
+
     async def start(self):
         """Starts listeners for all source channels."""
         # Identificar IDs enteros resueltos y posibles usernames pendientes (evita que un @username roto bloquee Telethon)
@@ -1311,6 +1378,9 @@ class TelegramReplicator:
         # Lanzar tareas de Ciclo de Temporalidades (:00 H1, :15 M15, :30 M30, :45 M15)
         for src_key, cycle_cfgs in cycle_targets:
             asyncio.create_task(self._timeframe_cycle_loop(src_key, cycle_cfgs))
+
+        # Recuperar lo publicado durante el reinicio (los mensajes en vivo ya se están escuchando)
+        recovery_task = asyncio.create_task(self._recover_missed_messages())
 
         logger.info("CLUB 10M Multi-Source Replicator Running...")
         await self.client.run_until_disconnected()
@@ -2023,7 +2093,7 @@ class TelegramReplicator:
         return False
 
     # --- PIPELINE ---
-    async def process_message(self, message: Message, priority: int, configs: list):
+    async def process_message(self, message: Message, priority: int, configs: list, recovering: bool = False):
         configs = [c for c in (configs or []) if self._matches_source_topic(message, c)]
         if not configs:
             return
@@ -2197,6 +2267,15 @@ class TelegramReplicator:
             # Si el destino no permite este archivo multimedia y el mensaje es solo media (sin texto), saltar
             if not text_to_send and not file_to_send:
                 continue
+
+            if recovering:
+                try:
+                    if await self._already_in_destination(dest_id, topic_id, text_to_send, message):
+                        logger.info(f"Recuperación: Msg {msg_id} ya estaba en {dest_id}, no se repite.")
+                        continue
+                except Exception as e_check:
+                    logger.warning(f"Recuperación: no se pudo comprobar Msg {msg_id} en {dest_id}: {e_check}")
+                logger.info(f"Recuperación: Msg {msg_id} faltaba en {dest_id}, enviándolo ahora.")
 
             try:
                 sent_msg = await self.client.send_message(
