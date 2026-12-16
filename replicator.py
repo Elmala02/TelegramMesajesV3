@@ -50,6 +50,8 @@ class TelegramReplicator:
         self._last_gtx_status = None
         self._last_bot_event_ts = {}
         self._last_edit_as_new_dedupe = {}
+        # Mensajes nuevos ya vistos (por ID y por texto) para no replicar duplicados: {clave: timestamp}
+        self._seen_new_messages = {}
 
         # Diccionario de reemplazos manuales específicos
         self.manual_replacements = {
@@ -822,6 +824,38 @@ class TelegramReplicator:
             return True
         return False
 
+    DUPLICATE_ID_WINDOW = 3600   # segundos: Telethon puede entregar dos veces el mismo mensaje (mismo ID)
+    DUPLICATE_TEXT_WINDOW = 120  # segundos: el origen publica el mismo texto dos veces seguidas (distinto ID)
+
+    def _drop_duplicates(self, message, configs: list) -> list:
+        """
+        Devuelve solo los destinos a los que este mensaje nuevo no se ha enviado ya.
+        El texto repetido NO se descarta si el destino recibe multimedia y el mensaje la trae
+        (dos fotos distintas pueden llevar el mismo texto).
+        """
+        now = time.time()
+        self._seen_new_messages = {
+            k: ts for k, ts in self._seen_new_messages.items() if now - ts < self.DUPLICATE_ID_WINDOW
+        }
+        text = self.normalize_text(message.text or "").strip()
+        result = []
+        for c in configs:
+            target = (message.chat_id, c.get('dest'), c.get('topic'))
+            id_key = ("id", *target, message.id)
+            text_key = ("text", *target, text)
+            same_id = id_key in self._seen_new_messages
+            check_text = bool(text) and not (message.media and c.get('allow_media', False))
+            same_text = check_text and now - self._seen_new_messages.get(text_key, 0.0) < self.DUPLICATE_TEXT_WINDOW
+            if same_id or same_text:
+                reason = "mismo ID recibido dos veces" if same_id else "mismo texto repetido por el origen"
+                logger.info(f"Duplicado: Msg {message.id} de {message.chat_id} omitido para {c.get('dest')} ({reason}).")
+                continue
+            self._seen_new_messages[id_key] = now
+            if text:
+                self._seen_new_messages[text_key] = now
+            result.append(c)
+        return result
+
     async def _get_configs_for_event(self, event):
         chat_id = event.chat_id
         configs = self.replication_map.get(chat_id)
@@ -1145,6 +1179,9 @@ class TelegramReplicator:
                     logger.info(f"NewMessage: Ignorando mensaje temporal de carga en {event.chat_id}.")
                     return
                 self._last_bot_event_ts[str(event.chat_id)] = time.time()
+                valid_configs = self._drop_duplicates(event.message, valid_configs)
+                if not valid_configs:
+                    return
                 priority = valid_configs[0].get('priority', 99)
                 await self.process_message(event.message, priority, valid_configs)
 
