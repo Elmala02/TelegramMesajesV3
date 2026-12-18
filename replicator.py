@@ -1890,6 +1890,7 @@ class TelegramReplicator:
         """
         allowed_ids = {
             -1002385852838, 2385852838, -2385852838,  # Origen Mcgarry and Gunter (hoy OMEGA GOLD)
+            -1002439412709, 2439412709, -2439412709,  # Origen TRADING CENTRAL FX (hoy IRON TRADE CENTRAL)
             -1004438757585, 4438757585, -4438757585,
             -1004308389038, 4308389038, -4308389038
         }

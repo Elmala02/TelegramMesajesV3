@@ -104,9 +104,16 @@ REPLICATION_MAP = {
             "source_topic_name": "Mcgarry and Gunter VIP"
         }
     ],
-    # TRADING CENTRAL FX -> IRON TRADE CENTRAL (NO MEDIA)
+    # TRADING CENTRAL FX -> IRON TRADE CENTRAL (imágenes sí, videos no, con filtro de rostros)
     -1002439412709: [
-        {"dest": -1005709954221, "name": "IRON TRADE CENTRAL 🛡️🔥", "priority": 1, "allow_media": False}
+        {
+            "dest": -1005709954221,
+            "name": "IRON TRADE CENTRAL 🛡️🔥",
+            "priority": 1,
+            "allow_media": True,
+            "allow_video": False,
+            "enable_face_detection": True  # No filtrar rostros: mantener esta línea si las señales se mudan a otro grupo
+        }
     ]
 }
 
