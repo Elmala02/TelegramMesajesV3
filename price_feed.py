@@ -29,7 +29,9 @@ class PriceFeed:
 
     def __init__(self):
         self._day_cache = {}    # (symbol, 'YYYY-MM-DD') -> [(ts, o, h, l, c)]
-        self._hour_cache = {}   # (symbol, 'YYYY-MM-DD HH') -> [(ts, bid, ask)]
+        self._hour_cache = {}   # (symbol, 'YYYY-MM-DD HH') -> velas de 1 minuto de esa hora
+        self._live_hour = {}    # hora en curso: (symbol, 'YYYY-MM-DD HH') -> (descargado_en, velas)
+        self._tick_cache = {}   # últimas horas de ticks pedidas (para SL y TP en el mismo minuto)
         self._lock = asyncio.Lock()
         self._last_request = 0.0
         self._client = None
@@ -72,7 +74,11 @@ class PriceFeed:
         return f"{symbol}/{day.year}/{day.month - 1:02d}/{day.day:02d}"
 
     async def _fetch_ticks(self, symbol, hour_dt):
-        """Ticks (ts, bid, ask) de una hora UTC. No se guardan: pesan mucho en memoria."""
+        """Ticks (ts, bid, ask) de una hora UTC. Se guardan solo las últimas 8 horas pedidas (pesan mucho)."""
+        key = (symbol, hour_dt.strftime("%Y-%m-%d %H"))
+        hit = self._tick_cache.get(key)
+        if hit and (hit[0] is None or time.time() - hit[0] < 120):
+            return hit[1]
         raw = await self._get(f"{self._day_path(symbol, hour_dt)}/{hour_dt.hour:02d}h_ticks.bi5")
         base = hour_dt.replace(minute=0, second=0, microsecond=0).timestamp()
         p = POINT[symbol]
@@ -80,6 +86,10 @@ class PriceFeed:
         for i in range(len(raw) // 20):
             ms, ask, bid, _, _ = struct.unpack(">3i2f", raw[i * 20:(i + 1) * 20])
             ticks.append((base + ms / 1000.0, bid / p, ask / p))
+        finished = hour_dt + timedelta(hours=1, minutes=5) < datetime.now(timezone.utc)
+        self._tick_cache[key] = (None if finished else time.time(), ticks)
+        while len(self._tick_cache) > 8:
+            self._tick_cache.pop(next(iter(self._tick_cache)))
         return ticks
 
     async def _hour_candles(self, symbol, hour_dt):
@@ -87,10 +97,16 @@ class PriceFeed:
         key = (symbol, hour_dt.strftime("%Y-%m-%d %H"))
         if key in self._hour_cache:
             return self._hour_cache[key]
+        # La hora en curso sigue creciendo: se reutiliza por 2 minutos para no pedirla una vez por cada señal
+        live = self._live_hour.get(key)
+        if live and time.time() - live[0] < 120:
+            return live[1]
         candles = self._ticks_to_candles(await self._fetch_ticks(symbol, hour_dt))
-        # Solo se guarda la hora si ya terminó (la hora en curso sigue creciendo)
         if hour_dt + timedelta(hours=1, minutes=5) < datetime.now(timezone.utc):
             self._hour_cache[key] = candles
+            self._live_hour.pop(key, None)
+        else:
+            self._live_hour = {key: (time.time(), candles)}
         return candles
 
     async def _day_candles(self, symbol, day):

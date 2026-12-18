@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytz
@@ -253,7 +254,7 @@ class SignalReporter:
         async with self._busy:
             note = await self._send("⏳ Calculando reporte...")
             try:
-                results, silent = await self._collect(start, end)
+                results, silent = await self._collect(start, end, note)
                 text = self._render(results, silent, start, end, daily, title)
                 if auto:
                     text += f"\n<i>{self.AUTO_TAG}. Escribe /ayuda para ver los comandos.</i>"
@@ -292,13 +293,34 @@ class SignalReporter:
             self._titles[key] = f"{name} → {dest}" if name else dest or str(key)
         return self._titles[key]
 
-    async def _collect(self, start, end):
+    async def _collect(self, start, end, note=None):
         start_utc = start.astimezone(timezone.utc)
         end_utc = end.astimezone(timezone.utc)
         eval_end = datetime.now(timezone.utc).timestamp()
         results, silent = [], []
-        for key, cfg_list in self._sources():
+        sources = self._sources()
+        progress = {"last_pct": -1, "last_ts": 0.0}
+
+        async def show(done_fraction, n_src, name):
+            """Edita el mensaje ⏳ con el porcentaje (máx. una vez cada 3 s para no molestar a Telegram)."""
+            if not note:
+                return
+            pct = int(min(99, done_fraction * 100))
+            now_ts = time.time()
+            if pct == progress["last_pct"] or (now_ts - progress["last_ts"] < 3 and pct - progress["last_pct"] < 10):
+                return
+            progress["last_pct"], progress["last_ts"] = pct, now_ts
+            filled = pct // 10
+            bar = "▓" * filled + "░" * (10 - filled)
+            try:
+                await note.edit(f"⏳ Calculando reporte... <b>{pct}%</b>\n{bar}\nGrupo {n_src} de {len(sources)}: {html.escape(name)}",
+                                parse_mode="html")
+            except Exception:
+                pass
+
+        for n_src, (key, cfg_list) in enumerate(sources, 1):
             name = await self._title(key, cfg_list)
+            await show((n_src - 1) / len(sources), n_src, name)
             signals = []
             try:
                 count = 0
@@ -321,8 +343,9 @@ class SignalReporter:
                 continue
             signals.reverse()
             signals = self._dedupe(signals)
-            for s in signals:
+            for n_sig, s in enumerate(signals):
                 await self._evaluate(s, eval_end)
+                await show((n_src - 1 + (n_sig + 1) / len(signals)) / len(sources), n_src, name)
             if not any(s.get("result") != "OTRO" for s in signals):
                 silent.append(name)
                 continue
@@ -387,12 +410,11 @@ class SignalReporter:
                 if (h >= tp if buy else l <= tp):
                     reached = max(reached, n)
             if sl_hit and reached > best:
-                # SL y TP en el mismo minuto: mirar tick por tick cuál fue primero
-                reached, sl_first = await self._resolve_minute(ts, buy, sl, tps, best)
-                best = max(best, reached)
-                if sl_first:
-                    break
-                continue
+                # SL y TP en el mismo minuto: se toma como primero el que estaba más cerca del precio de apertura
+                tp_next = tps[best]
+                if abs(o - sl) > abs(tp_next - o):
+                    best = reached  # el TP llegó primero; luego tocó SL en el mismo minuto
+                break
             best = reached
             if sl_hit:
                 break
@@ -407,21 +429,6 @@ class SignalReporter:
             s["result"] = "SL"
         else:
             s["result"] = "ABIERTA"
-
-    async def _resolve_minute(self, minute_ts, buy, sl, tps, best):
-        try:
-            ticks = await self.feed.ticks_in_minute("XAUUSD", minute_ts)
-        except PriceUnavailable:
-            ticks = []
-        if not ticks:
-            return best, True  # sin ticks: se cuenta el SL primero (lo más conservador)
-        for _, bid, _ in ticks:
-            if (bid <= sl if buy else bid >= sl):
-                return best, True
-            for n, tp in enumerate(tps, 1):
-                if (bid >= tp if buy else bid <= tp):
-                    best = max(best, n)
-        return best, False
 
     # ---------- texto ----------
     def _render(self, results, silent, start, end, daily, title):
