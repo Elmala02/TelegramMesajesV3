@@ -1,0 +1,179 @@
+# price_feed.py
+# Precios históricos gratis (sin clave) de Dukascopy para medir si una señal tocó TP o SL.
+# Dukascopy bloquea por unos minutos si se le piden muchos archivos seguidos, así que:
+#  - cada archivo se pide una sola vez y se guarda en memoria,
+#  - las descargas van de una en una con pausa entre ellas,
+#  - si responde 429 o se cae la conexión, se espera y se reintenta.
+import asyncio
+import logging
+import lzma
+import struct
+import time
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://datafeed.dukascopy.com/datafeed"
+POINT = {"XAUUSD": 1000.0, "XAGUSD": 1000.0}
+
+
+class PriceUnavailable(Exception):
+    """No se pudieron descargar los precios (Dukascopy bloqueó o no respondió)."""
+
+
+class PriceFeed:
+    MIN_GAP = 4.0          # segundos entre descargas
+    RETRY_WAITS = (30, 90, 180, 300)  # esperas tras 429 / caída de conexión
+
+    def __init__(self):
+        self._day_cache = {}    # (symbol, 'YYYY-MM-DD') -> [(ts, o, h, l, c)]
+        self._hour_cache = {}   # (symbol, 'YYYY-MM-DD HH') -> [(ts, bid, ask)]
+        self._lock = asyncio.Lock()
+        self._last_request = 0.0
+        self._client = None
+
+    # ---------- descarga ----------
+    async def _get(self, path: str) -> bytes:
+        """Descarga un archivo .bi5 respetando el ritmo. Devuelve b'' si no hay datos (fin de semana)."""
+        async with self._lock:
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+            attempts = (0,) + self.RETRY_WAITS
+            for i, wait in enumerate(attempts):
+                if wait:
+                    logger.warning(f"Precios: Dukascopy ocupado, reintento en {wait}s ({path})")
+                    await asyncio.sleep(wait)
+                gap = self.MIN_GAP - (time.time() - self._last_request)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+                self._last_request = time.time()
+                try:
+                    r = await self._client.get(f"{BASE_URL}/{path}")
+                except Exception as e:
+                    logger.warning(f"Precios: error de conexión ({type(e).__name__}) en {path}")
+                    continue
+                if r.status_code == 404:
+                    return b""
+                if r.status_code != 200:
+                    continue
+                if not r.content:
+                    return b""
+                try:
+                    return lzma.decompress(r.content)
+                except Exception:
+                    # Respuesta que no es un archivo (p. ej. JSON de error): se trata como bloqueo
+                    continue
+            raise PriceUnavailable(path)
+
+    @staticmethod
+    def _day_path(symbol, day):
+        return f"{symbol}/{day.year}/{day.month - 1:02d}/{day.day:02d}"
+
+    async def _fetch_ticks(self, symbol, hour_dt):
+        """Ticks (ts, bid, ask) de una hora UTC. No se guardan: pesan mucho en memoria."""
+        raw = await self._get(f"{self._day_path(symbol, hour_dt)}/{hour_dt.hour:02d}h_ticks.bi5")
+        base = hour_dt.replace(minute=0, second=0, microsecond=0).timestamp()
+        p = POINT[symbol]
+        ticks = []
+        for i in range(len(raw) // 20):
+            ms, ask, bid, _, _ = struct.unpack(">3i2f", raw[i * 20:(i + 1) * 20])
+            ticks.append((base + ms / 1000.0, bid / p, ask / p))
+        return ticks
+
+    async def _hour_candles(self, symbol, hour_dt):
+        """Velas de 1 minuto de una hora UTC armadas con sus ticks (para el día en curso)."""
+        key = (symbol, hour_dt.strftime("%Y-%m-%d %H"))
+        if key in self._hour_cache:
+            return self._hour_cache[key]
+        candles = self._ticks_to_candles(await self._fetch_ticks(symbol, hour_dt))
+        # Solo se guarda la hora si ya terminó (la hora en curso sigue creciendo)
+        if hour_dt + timedelta(hours=1, minutes=5) < datetime.now(timezone.utc):
+            self._hour_cache[key] = candles
+        return candles
+
+    async def _day_candles(self, symbol, day):
+        """Velas de 1 minuto (BID) de un día UTC. Usa el archivo diario; si aún no existe, arma las velas con los ticks por hora."""
+        key = (symbol, day.strftime("%Y-%m-%d"))
+        if key in self._day_cache:
+            return self._day_cache[key]
+        now = datetime.now(timezone.utc)
+        day_start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        day_end = day_start + timedelta(days=1)
+        if day_start > now:
+            return []
+        p = POINT[symbol]
+        candles = []
+        raw = b""
+        if day_end + timedelta(hours=1) < now:
+            raw = await self._get(f"{self._day_path(symbol, day)}/BID_candles_min_1.bi5")
+        if raw:
+            base = day_start.timestamp()
+            for i in range(len(raw) // 24):
+                sec, o, c, lo, hi, _ = struct.unpack(">5if", raw[i * 24:(i + 1) * 24])
+                candles.append((base + sec, o / p, hi / p, lo / p, c / p))
+        elif day_start.weekday() != 5:  # sábado no hay mercado
+            hour = day_start
+            while hour < min(day_end, now):
+                candles.extend(await self._hour_candles(symbol, hour))
+                hour += timedelta(hours=1)
+        if day_end + timedelta(hours=1) < now and (raw or day_start.weekday() == 5):
+            self._day_cache[key] = candles
+            # Las horas de ese día ya no hacen falta
+            for k in [k for k in self._hour_cache if k[0] == symbol and k[1].startswith(key[1])]:
+                del self._hour_cache[k]
+            # No guardar más de 60 días
+            for k in sorted(k for k in self._day_cache if k[0] == symbol)[:-60]:
+                del self._day_cache[k]
+        return candles
+
+    @staticmethod
+    def _ticks_to_candles(ticks):
+        out, cur = [], None
+        for ts, bid, _ in ticks:
+            m = int(ts // 60) * 60
+            if cur is None or cur[0] != m:
+                if cur:
+                    out.append(tuple(cur))
+                cur = [m, bid, bid, bid, bid]
+            else:
+                cur[2] = max(cur[2], bid)
+                cur[3] = min(cur[3], bid)
+                cur[4] = bid
+        if cur:
+            out.append(tuple(cur))
+        return out
+
+    # ---------- consultas ----------
+    async def candles_between(self, symbol, start_ts, end_ts):
+        """Velas de 1 minuto (ts, open, high, low, close) con inicio entre start_ts y end_ts."""
+        start = datetime.fromtimestamp(start_ts, timezone.utc).date()
+        end = datetime.fromtimestamp(end_ts, timezone.utc).date()
+        out = []
+        d = start
+        while d <= end:
+            for c in await self._day_candles(symbol, d):
+                if start_ts <= c[0] < end_ts:
+                    out.append(c)
+            d += timedelta(days=1)
+        return out
+
+    async def prefetch(self, symbol):
+        """Descarga en segundo plano lo que falte de hoy y ayer para que el reporte salga rápido."""
+        now = datetime.now(timezone.utc)
+        for days_back in (1, 0):
+            await self._day_candles(symbol, (now - timedelta(days=days_back)).date())
+
+    async def price_at(self, symbol, ts):
+        """Último precio de cierre antes de ts (busca hasta 3 días atrás por los fines de semana)."""
+        for days in (1, 3):  # primero el último día; si está vacío (fin de semana), hasta 3 días
+            candles = await self.candles_between(symbol, ts - days * 86400, ts)
+            if candles:
+                return candles[-1][4]
+        return None
+
+    async def ticks_in_minute(self, symbol, minute_ts):
+        hour = datetime.fromtimestamp(minute_ts, timezone.utc).replace(minute=0, second=0, microsecond=0)
+        ticks = await self._fetch_ticks(symbol, hour)
+        return [t for t in ticks if minute_ts <= t[0] < minute_ts + 60]

@@ -1,0 +1,549 @@
+# signal_report.py
+# Reporte de resultados: qué señales de cada grupo origen tocaron TP y cuáles SL.
+# No guarda nada en disco (Render borra el disco en cada deploy): cada reporte vuelve a leer
+# el historial de los grupos origen en Telegram y compara cada señal con el precio real del oro.
+import asyncio
+import html
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+
+import pytz
+
+from price_feed import PriceFeed, PriceUnavailable
+
+logger = logging.getLogger(__name__)
+
+MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+WEEKDAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+HORIZON = 5 * 86400        # una señal sin TP ni SL después de 5 días queda como abierta
+SYMBOL_BAND = 0.08         # SL/TP deben estar a menos del 8% del precio del activo
+MAX_MSGS_PER_SOURCE = 4000
+MAX_RANGE_DAYS = 62
+
+NUM = r'(\d{1,6}(?:\.\d+)?)'
+SL_RE = re.compile(r'(?:\bSL\b|\bS/L\b|STOP\s*-?\s*LOSS|STOPLOSS)\s*(?:\d(?!\d))?[^\d\n]{0,12}?' + NUM)
+TP_RE = re.compile(r'(?:\bTP|\bT/P|TAKE\s*-?\s*PROFIT|\bTARGET)\s*(?:\d(?!\d))?[^\d\n]{0,12}?'
+                   r'(\d{1,6}(?:\.\d+)?(?:\s*[/,|\-–]\s*\d{1,6}(?:\.\d+)?)*)')
+DIR_RE = re.compile(r'\b(BUY|COMPRA|COMPRAR|LONG|SELL|VENTA|VENDER|SHORT)\b')
+# Mensajes de seguimiento ("mover SL", "TP1 hit +40 pips", "cerrar") que no son señales nuevas
+UPDATE_RE = re.compile(r'\bMOVE\b|\bMOV(?:ER|EMOS|E)\b|MUEVE|BREAK\s*-?\s*EVEN|\bBE\b|\bCLOSE|\bCERRA|\bHIT\b|ALCANZAD|'
+                       r'\bSECURE|\bPARTIAL|\bRUNNING\b|\bPIPS\b|\bBOOK\b|ASEGURA')
+PENDING_RE = re.compile(r'\b(?:BUY|SELL|COMPRA|VENTA)\s*(?:LIMIT|STOP)\b|\bPENDIENTE\b|\bPENDING\b')
+LEVEL_LINE_RE = re.compile(r'\bTP|\bT/P|TAKE\s*-?\s*PROFIT|\bTARGET|\bSL\b|\bS/L\b|STOP\s*-?\s*LOSS|STOPLOSS')
+
+
+def parse_signal_text(text):
+    """Saca dirección, SL, TPs y posibles precios de entrada de una señal. None si no parece señal."""
+    if not text:
+        return None
+    t = text.upper().replace("–", "-").replace("—", "-")
+    t = re.sub(r'(\d),(\d{3})(?!\d)', r'\1\2', t)        # 3,650.5 -> 3650.5
+    t = re.sub(r'(\d),(\d{1,2})(?!\d)', r'\1.\2', t)     # 3650,5 -> 3650.5
+    m = DIR_RE.search(t)
+    direction = None
+    if m:
+        direction = "BUY" if m.group(1) in ("BUY", "COMPRA", "COMPRAR", "LONG") else "SELL"
+
+    sl = None
+    m_sl = SL_RE.search(t)
+    if m_sl:
+        sl = float(m_sl.group(1))
+
+    tps = []
+    for m_tp in TP_RE.finditer(t):
+        for part in re.split(r'[/,|\-]', m_tp.group(1)):
+            part = part.strip()
+            if part:
+                try:
+                    tps.append(float(part))
+                except ValueError:
+                    pass
+
+    if sl is None and not tps:
+        return None
+    if direction is None:
+        # Sin BUY/SELL escrito: se deduce de los niveles (TP por encima del SL = compra)
+        if sl is None or not tps or tps[0] == sl:
+            return None
+        direction = "BUY" if tps[0] > sl else "SELL"
+
+    entries = []
+    for line in t.split("\n"):
+        if LEVEL_LINE_RE.search(line):
+            continue
+        for n in re.findall(r'(?<![\d.])(\d{2,6}(?:\.\d+)?)(?![\d.])', line):
+            entries.append(float(n))
+    if UPDATE_RE.search(t) and (not m or not entries):
+        return None
+    return {
+        "direction": direction,
+        "sl": sl,
+        "tps": tps,
+        "entries": entries,
+        "pending": bool(PENDING_RE.search(t)),
+    }
+
+
+class SignalReporter:
+    def __init__(self, client, replicator, replication_map, report_cfg):
+        self.client = client
+        self.replicator = replicator
+        self.replication_map = replication_map
+        self.chat_id = report_cfg["chat_id"]
+        self.tz = pytz.timezone(report_cfg.get("timezone", "America/Bogota"))
+        hh, mm = report_cfg.get("daily_time", "23:00").split(":")
+        self.daily_h, self.daily_m = int(hh), int(mm)
+        self.weekly_day = report_cfg.get("weekly_day", 6)
+        self.feed = PriceFeed()
+        self._titles = {}
+        self._busy = asyncio.Lock()
+
+    # ---------- arranque ----------
+    def register(self):
+        from telethon import events
+
+        @self.client.on(events.NewMessage())
+        async def report_command_handler(event):
+            if event.chat_id != self.chat_id:
+                return
+            text = (event.message.message or "").strip()
+            if not text.startswith("/"):
+                return
+            asyncio.create_task(self.handle_command(text))
+
+        asyncio.create_task(self._daily_loop())
+        asyncio.create_task(self._prefetch_loop())
+        logger.info(f"Reporte: activo en {self.chat_id} (diario {self.daily_h:02d}:{self.daily_m:02d}).")
+
+    async def _prefetch_loop(self):
+        """Cada hora baja los precios nuevos para que el reporte no tenga que esperar a Dukascopy."""
+        await asyncio.sleep(120)
+        while True:
+            try:
+                await self.feed.prefetch("XAUUSD")
+            except Exception as e:
+                logger.warning(f"Reporte: no se pudieron adelantar precios: {e}")
+            await asyncio.sleep(3600)
+
+    async def _daily_loop(self):
+        await asyncio.sleep(30)
+        # Si el bot se reinició justo a la hora del reporte, enviarlo si aún no salió
+        now = datetime.now(self.tz)
+        target = now.replace(hour=self.daily_h, minute=self.daily_m, second=0, microsecond=0)
+        if target <= now < target + timedelta(minutes=50):
+            await self._send_scheduled(now.date(), check_sent=True)
+        while True:
+            now = datetime.now(self.tz)
+            target = now.replace(hour=self.daily_h, minute=self.daily_m, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            await asyncio.sleep((target - now).total_seconds())
+            await self._send_scheduled(target.date())
+
+    AUTO_TAG = "Reporte automático"
+
+    async def _send_scheduled(self, day, check_sent=False):
+        try:
+            if check_sent and await self._already_sent(f"REPORTE DIARIO · {self._fmt_day(day)}"):
+                return
+            start, end = self._day_bounds(day)
+            await self.send_report(start, min(end, datetime.now(self.tz)), daily=True, auto=True)
+            if day.weekday() == self.weekly_day:
+                monday = day - timedelta(days=day.weekday())
+                w_start, _ = self._day_bounds(monday)
+                await self.send_report(w_start, datetime.now(self.tz), title="REPORTE SEMANAL")
+        except Exception as e:
+            logger.error(f"Reporte: falló el reporte programado: {e}", exc_info=True)
+
+    async def _already_sent(self, marker):
+        try:
+            async for msg in self.client.iter_messages(self.chat_id, limit=30):
+                if marker in (msg.message or "") and self.AUTO_TAG in (msg.message or ""):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    # ---------- comandos ----------
+    HELP = (
+        "📊 <b>Comandos del reporte</b>\n\n"
+        "/hoy · lo de hoy hasta ahora\n"
+        "/ayer · el día de ayer\n"
+        "/semana · esta semana (desde el lunes)\n"
+        "/semanapasada · la semana anterior\n"
+        "/mes · este mes\n"
+        "/dias 7 · los últimos 7 días\n"
+        "/reporte 15/12 · un día\n"
+        "/reporte 10/12 17/12 · entre dos fechas\n"
+        "/ayuda · esta lista"
+    )
+
+    async def handle_command(self, text):
+        cmd, *args = text.lower().split()
+        cmd = cmd.lstrip("/").split("@")[0]
+        now = datetime.now(self.tz)
+        today = now.date()
+        try:
+            if cmd in ("ayuda", "help", "comandos"):
+                await self._send(self.HELP)
+                return
+            if cmd in ("hoy", "reporte") and not args:
+                start, _ = self._day_bounds(today)
+                return await self.send_report(start, now, daily=True)
+            if cmd == "ayer":
+                start, end = self._day_bounds(today - timedelta(days=1))
+                return await self.send_report(start, end, daily=True)
+            if cmd == "semana" and args and args[0] == "pasada" or cmd == "semanapasada":
+                monday = today - timedelta(days=today.weekday() + 7)
+                start, _ = self._day_bounds(monday)
+                end, _ = self._day_bounds(monday + timedelta(days=7))
+                return await self.send_report(start, end, title="REPORTE SEMANAL")
+            if cmd == "semana":
+                start, _ = self._day_bounds(today - timedelta(days=today.weekday()))
+                return await self.send_report(start, now, title="REPORTE SEMANAL")
+            if cmd == "mes":
+                start, _ = self._day_bounds(today.replace(day=1))
+                return await self.send_report(start, now, title="REPORTE DEL MES")
+            if cmd == "dias":
+                n = int(args[0]) if args and args[0].isdigit() else 7
+                n = max(1, min(n, MAX_RANGE_DAYS))
+                start, _ = self._day_bounds(today - timedelta(days=n - 1))
+                return await self.send_report(start, now, title=f"ÚLTIMOS {n} DÍAS")
+            if cmd == "reporte" and args:
+                dates = [self._parse_date(a, today) for a in re.split(r'\s+|(?<=\d)-(?=\d)', " ".join(args)) if a]
+                if not dates or None in dates:
+                    await self._send("No entendí la fecha. Usa por ejemplo <code>/reporte 15/12</code> o <code>/reporte 10/12 17/12</code>.")
+                    return
+                d1, d2 = min(dates), max(dates)
+                if (d2 - d1).days >= MAX_RANGE_DAYS:
+                    await self._send(f"Ese rango es muy largo. Máximo {MAX_RANGE_DAYS} días.")
+                    return
+                start, _ = self._day_bounds(d1)
+                _, end = self._day_bounds(d2)
+                if d1 == d2:
+                    return await self.send_report(start, min(end, now), daily=True)
+                return await self.send_report(start, min(end, now), title="REPORTE")
+        except Exception as e:
+            logger.error(f"Reporte: error con el comando '{text}': {e}", exc_info=True)
+            await self._send("⚠️ No pude armar el reporte. Intenta de nuevo en unos minutos.")
+
+    @staticmethod
+    def _parse_date(s, today):
+        m = re.fullmatch(r'(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?', s)
+        if not m:
+            return None
+        d, mo = int(m.group(1)), int(m.group(2))
+        y = int(m.group(3)) if m.group(3) else today.year
+        if y < 100:
+            y += 2000
+        try:
+            dt = today.replace(year=y, month=mo, day=d)
+        except ValueError:
+            return None
+        if not m.group(3) and dt > today:
+            dt = dt.replace(year=y - 1)
+        return dt
+
+    # ---------- reporte ----------
+    async def send_report(self, start, end, daily=False, title=None, auto=False):
+        """start/end en hora de Colombia."""
+        if self._busy.locked():
+            await self._send("⏳ Ya estoy armando otro reporte, en un momento sigo con este.")
+        async with self._busy:
+            note = await self._send("⏳ Calculando reporte...")
+            try:
+                results, silent = await self._collect(start, end)
+                text = self._render(results, silent, start, end, daily, title)
+                if auto:
+                    text += f"\n<i>{self.AUTO_TAG}. Escribe /ayuda para ver los comandos.</i>"
+            except PriceUnavailable:
+                text = "⚠️ El proveedor de precios no respondió. Vuelve a intentar en unos minutos."
+            if note:
+                try:
+                    await note.delete()
+                except Exception:
+                    pass
+            for chunk in self._split(text):
+                await self._send(chunk)
+
+    def _sources(self):
+        seen, out = set(), []
+        for key, cfgs in self.replication_map.items():
+            if not isinstance(key, int):
+                continue
+            cfg_list = cfgs if isinstance(cfgs, list) else [cfgs]
+            cfg_list = [c for c in cfg_list if not (c.get('edit_as_new') or c.get('timeframe_cycle') or c.get('auto_refresh_minutes'))]
+            if not cfg_list or id(cfgs) in seen:
+                continue
+            seen.add(id(cfgs))
+            out.append((key, cfg_list))
+        return out
+
+    async def _title(self, key, cfg_list):
+        if key not in self._titles:
+            name = None
+            try:
+                ent = await self.client.get_entity(key)
+                name = getattr(ent, 'title', None) or getattr(ent, 'username', None)
+            except Exception:
+                pass
+            dest = cfg_list[0].get('name', '')
+            self._titles[key] = f"{name} → {dest}" if name else dest or str(key)
+        return self._titles[key]
+
+    async def _collect(self, start, end):
+        start_utc = start.astimezone(timezone.utc)
+        end_utc = end.astimezone(timezone.utc)
+        eval_end = datetime.now(timezone.utc).timestamp()
+        results, silent = [], []
+        for key, cfg_list in self._sources():
+            name = await self._title(key, cfg_list)
+            signals = []
+            try:
+                count = 0
+                async for msg in self.client.iter_messages(key, offset_date=end_utc):
+                    if msg.date < start_utc:
+                        break
+                    count += 1
+                    if count > MAX_MSGS_PER_SOURCE:
+                        break
+                    if not any(self.replicator._matches_source_topic(msg, c) for c in cfg_list):
+                        continue
+                    parsed = parse_signal_text(msg.message or "")
+                    if parsed:
+                        parsed["ts"] = msg.date.timestamp()
+                        parsed["msg_id"] = msg.id
+                        signals.append(parsed)
+            except Exception as e:
+                logger.warning(f"Reporte: no se pudo leer {key}: {e}")
+                results.append({"name": name, "signals": [], "error": True})
+                continue
+            signals.reverse()
+            signals = self._dedupe(signals)
+            for s in signals:
+                await self._evaluate(s, eval_end)
+            if not any(s.get("result") != "OTRO" for s in signals):
+                silent.append(name)
+                continue
+            results.append({"name": name, "signals": signals, "error": False})
+            await asyncio.sleep(0.3)
+        return results, silent
+
+    @staticmethod
+    def _dedupe(signals):
+        out, last = [], {}
+        for s in signals:
+            k = (s["direction"], s["sl"], tuple(s["tps"][:3]))
+            if k in last and s["ts"] - last[k] < 1800:
+                continue
+            last[k] = s["ts"]
+            out.append(s)
+        return out
+
+    async def _evaluate(self, s, eval_end):
+        """Llena s['result']: TP / SL / ABIERTA / NO_ACTIVADA / NO_MEDIDA, y s['tp_level']."""
+        s["result"], s["tp_level"] = "NO_MEDIDA", 0
+        ref = await self.feed.price_at("XAUUSD", s["ts"])
+        if not ref:
+            return
+        def near(x):
+            return x is not None and abs(x - ref) / ref <= SYMBOL_BAND
+        sl = s["sl"] if near(s["sl"]) else None
+        buy = s["direction"] == "BUY"
+        tps = sorted({x for x in s["tps"] if near(x)}, reverse=not buy)
+        if sl is None and not tps:
+            s["result"] = "OTRO"  # otro activo (plata, índices, forex...) o un aviso tipo "TP1 HIT +40 pips"
+            return
+        s["symbol"] = "XAUUSD"
+        entries = [x for x in s["entries"] if abs(x - ref) / ref <= SYMBOL_BAND]
+        s["entry"] = entries[0] if entries else ref
+        # Niveles al revés (TP por debajo del SL en una compra) = mal leído
+        if sl is not None and tps and ((buy and tps[0] <= sl) or (not buy and tps[0] >= sl)):
+            return
+        s["tps"] = tps
+
+        start_ts = (int(s["ts"] // 60) + 1) * 60
+        end_ts = min(eval_end, s["ts"] + HORIZON)
+        candles = await self.feed.candles_between("XAUUSD", start_ts, end_ts)
+
+        i = 0
+        if s["pending"] and entries:
+            lo, hi = min(entries), max(entries)
+            while i < len(candles) and not (candles[i][3] <= hi and candles[i][2] >= lo):
+                i += 1
+            if i >= len(candles):
+                s["result"] = "NO_ACTIVADA"
+                return
+            i += 1
+        elif sl is not None and ((buy and ref <= sl) or (not buy and ref >= sl)):
+            return  # el precio ya estaba más allá del SL cuando llegó la señal
+
+        best = 0
+        for ts, o, h, l, c in candles[i:]:
+            sl_hit = sl is not None and (l <= sl if buy else h >= sl)
+            reached = best
+            for n, tp in enumerate(tps, 1):
+                if (h >= tp if buy else l <= tp):
+                    reached = max(reached, n)
+            if sl_hit and reached > best:
+                # SL y TP en el mismo minuto: mirar tick por tick cuál fue primero
+                reached, sl_first = await self._resolve_minute(ts, buy, sl, tps, best)
+                best = max(best, reached)
+                if sl_first:
+                    break
+                continue
+            best = reached
+            if sl_hit:
+                break
+            if tps and best == len(tps):
+                break
+        else:
+            sl_hit = False
+
+        if best:
+            s["result"], s["tp_level"] = "TP", best
+        elif sl_hit:
+            s["result"] = "SL"
+        else:
+            s["result"] = "ABIERTA"
+
+    async def _resolve_minute(self, minute_ts, buy, sl, tps, best):
+        try:
+            ticks = await self.feed.ticks_in_minute("XAUUSD", minute_ts)
+        except PriceUnavailable:
+            ticks = []
+        if not ticks:
+            return best, True  # sin ticks: se cuenta el SL primero (lo más conservador)
+        for _, bid, _ in ticks:
+            if (bid <= sl if buy else bid >= sl):
+                return best, True
+            for n, tp in enumerate(tps, 1):
+                if (bid >= tp if buy else bid <= tp):
+                    best = max(best, n)
+        return best, False
+
+    # ---------- texto ----------
+    def _render(self, results, silent, start, end, daily, title):
+        if daily:
+            header = f"📊 <b>REPORTE DIARIO · {self._fmt_day(start.date())}</b>"
+        else:
+            last = (end - timedelta(seconds=1)).date()
+            header = f"📊 <b>{title or 'REPORTE'} · {self._fmt_short(start.date())} – {self._fmt_short(last)}</b>"
+        lines = [header, ""]
+
+        rows = []
+        tot = {"n": 0, "tp": 0, "sl": 0, "open": 0}
+        for r in results:
+            r["signals"] = [s for s in r["signals"] if s.get("result") != "OTRO"]
+            sigs = [s for s in r["signals"] if s.get("result") != "NO_MEDIDA"]
+            other = len(r["signals"]) - len(sigs)
+            tp = sum(1 for s in sigs if s["result"] == "TP")
+            sl = sum(1 for s in sigs if s["result"] == "SL")
+            op = sum(1 for s in sigs if s["result"] == "ABIERTA")
+            na = sum(1 for s in sigs if s["result"] == "NO_ACTIVADA")
+            wr = tp / (tp + sl) * 100 if tp + sl else None
+            rows.append((r, sigs, other, tp, sl, op, na, wr))
+            tot["n"] += len(sigs)
+            tot["tp"] += tp
+            tot["sl"] += sl
+            tot["open"] += op
+
+        rows.sort(key=lambda x: (x[7] is None, -(x[7] or 0), -x[3]))
+        for r, sigs, other, tp, sl, op, na, wr in rows:
+            name = html.escape(r["name"])
+            if r.get("error"):
+                lines.append(f"⚠️ <b>{name}</b>\n    No pude leer el grupo")
+                lines.append("")
+                continue
+            dot = "⚪" if wr is None else "🟢" if wr >= 60 else "🟡" if wr >= 40 else "🔴"
+            parts = [f"{len(sigs)} señal{'es' if len(sigs) != 1 else ''}", f"✅ {tp} TP", f"❌ {sl} SL"]
+            if op:
+                parts.append(f"⏳ {op} abierta{'s' if op != 1 else ''}")
+            if na:
+                parts.append(f"⏸ {na} sin activar")
+            if wr is not None:
+                parts.append(f"<b>{wr:.0f}%</b>")
+            lines.append(f"{dot} <b>{name}</b>\n    " + " · ".join(parts))
+            if other:
+                lines.append(f"    ({other} no medida{'s' if other != 1 else ''}: no se pudo leer bien)")
+            if daily:
+                for s in r["signals"]:
+                    lines.append("    " + self._fmt_signal(s))
+            lines.append("")
+
+        if silent:
+            lines.append("💤 Sin señales: " + ", ".join(html.escape(n) for n in silent))
+            lines.append("")
+
+        closed = tot["tp"] + tot["sl"]
+        summary = f"<b>Total:</b> {tot['n']} señales · ✅ {tot['tp']} TP · ❌ {tot['sl']} SL"
+        if tot["open"]:
+            summary += f" · ⏳ {tot['open']} abiertas"
+        if closed:
+            summary += f" · <b>{tot['tp'] / closed * 100:.0f}%</b>"
+        lines.append(summary)
+        ranked = [x for x in rows if x[7] is not None and x[3] + x[4] >= 1]
+        if len(ranked) >= 2:
+            lines.append(f"🏆 Mejor: {html.escape(ranked[0][0]['name'])}")
+            lines.append(f"⚠️ Peor: {html.escape(ranked[-1][0]['name'])}")
+        lines.append("")
+        lines.append("<i>Precio: XAUUSD de Dukascopy, medido desde que llegó la señal. Si tocó TP1 cuenta como TP aunque luego toque SL.</i>")
+        return "\n".join(lines)
+
+    def _fmt_signal(self, s):
+        t = datetime.fromtimestamp(s["ts"], self.tz).strftime("%I:%M %p").lstrip("0")
+        entry = s.get("entry")
+        price = f" {entry:g}" if entry else ""
+        res = s.get("result")
+        tag = {
+            "TP": f"✅ TP{s.get('tp_level', 1)}",
+            "SL": "❌ SL",
+            "ABIERTA": "⏳ abierta",
+            "NO_ACTIVADA": "⏸ no se activó",
+            "NO_MEDIDA": "➖ no medida",
+        }.get(res, res)
+        return f"{t} {s['direction']}{price} → {tag}"
+
+    def _fmt_day(self, d):
+        return f"{WEEKDAYS[d.weekday()]} {d.day} {MONTHS[d.month - 1]} {d.year}"
+
+    @staticmethod
+    def _fmt_short(d):
+        return f"{d.day} {MONTHS[d.month - 1]}"
+
+    def _day_bounds(self, d):
+        start = self.tz.localize(datetime(d.year, d.month, d.day))
+        end = self.tz.localize(datetime(d.year, d.month, d.day) + timedelta(days=1))
+        return start, end
+
+    @staticmethod
+    def _split(text, limit=3900):
+        chunks, cur = [], ""
+        for block in text.split("\n\n"):
+            piece = block + "\n\n"
+            if len(cur) + len(piece) > limit and cur:
+                chunks.append(cur.rstrip())
+                cur = ""
+            while len(piece) > limit:
+                chunks.append(piece[:limit])
+                piece = piece[limit:]
+            cur += piece
+        if cur.strip():
+            chunks.append(cur.rstrip())
+        return chunks
+
+    async def _send(self, text):
+        for attempt in range(2):
+            try:
+                return await self.client.send_message(self.chat_id, text, parse_mode="html", link_preview=False)
+            except Exception as e:
+                if attempt == 0:
+                    # Telethon a veces no conoce el grupo todavía: cargar los chats y reintentar
+                    try:
+                        await self.client.get_dialogs(limit=None)
+                    except Exception:
+                        pass
+                    continue
+                logger.error(f"Reporte: no se pudo enviar al grupo {self.chat_id}: {e}")
+        return None

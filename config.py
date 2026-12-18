@@ -117,6 +117,15 @@ REPLICATION_MAP = {
     ]
 }
 
+# Reporte de resultados (qué grupos tocaron TP y cuáles SL), al grupo privado "📊 Reporte Bot"
+# Hora de Colombia. weekly_day: 6 = domingo (ese día además sale el resumen de la semana)
+REPORT_CONFIG = {
+    "chat_id": -1005866975798,
+    "daily_time": "23:00",
+    "weekly_day": 6,
+    "timezone": "America/Bogota"
+}
+
 # Configuración de Filtros
 PROMO_TRIGGERS = [
     "promo", "promoción", "promocion", "canal", "únete", 

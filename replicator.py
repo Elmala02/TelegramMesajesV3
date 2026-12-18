@@ -1382,6 +1382,16 @@ class TelegramReplicator:
         # Recuperar lo publicado durante el reinicio (los mensajes en vivo ya se están escuchando)
         recovery_task = asyncio.create_task(self._recover_missed_messages())
 
+        # Reporte diario de TP/SL por grupo origen (si falla, el replicador sigue normal)
+        try:
+            import signal_report
+            from config import REPORT_CONFIG
+            if REPORT_CONFIG.get("chat_id"):
+                self.reporter = signal_report.SignalReporter(self.client, self, self.replication_map, REPORT_CONFIG)
+                self.reporter.register()
+        except Exception as e:
+            logger.error(f"Reporte: no se pudo activar: {e}", exc_info=True)
+
         logger.info("CLUB 10M Multi-Source Replicator Running...")
         await self.client.run_until_disconnected()
 
