@@ -322,7 +322,8 @@ class SignalReporter:
             name = await self._title(key, cfg_list)
             await show((n_src - 1) / len(sources), n_src, name)
             signals = []
-            try:
+
+            async def read_group():
                 count = 0
                 async for msg in self.client.iter_messages(key, offset_date=end_utc):
                     if msg.date < start_utc:
@@ -337,9 +338,17 @@ class SignalReporter:
                         parsed["ts"] = msg.date.timestamp()
                         parsed["msg_id"] = msg.id
                         signals.append(parsed)
+
+            try:
+                # Si un grupo no se encuentra o Telegram tarda demasiado, se salta y se sigue con los demás
+                await asyncio.wait_for(read_group(), timeout=120)
+            except asyncio.TimeoutError:
+                logger.warning(f"Reporte: {key} tardó demasiado en leerse, se salta")
+                results.append({"name": name, "signals": [], "error": "tardó demasiado en responder"})
+                continue
             except Exception as e:
                 logger.warning(f"Reporte: no se pudo leer {key}: {e}")
-                results.append({"name": name, "signals": [], "error": True})
+                results.append({"name": name, "signals": [], "error": "no encontrado (la cuenta del bot no está en el grupo o cambió el ID)"})
                 continue
             signals.reverse()
             signals = self._dedupe(signals)
@@ -349,7 +358,7 @@ class SignalReporter:
             if not any(s.get("result") != "OTRO" for s in signals):
                 silent.append(name)
                 continue
-            results.append({"name": name, "signals": signals, "error": False})
+            results.append({"name": name, "signals": signals, "error": None})
             await asyncio.sleep(0.3)
         return results, silent
 
@@ -460,7 +469,7 @@ class SignalReporter:
         for r, sigs, other, tp, sl, op, na, wr in rows:
             name = html.escape(r["name"])
             if r.get("error"):
-                lines.append(f"⚠️ <b>{name}</b>\n    No pude leer el grupo")
+                lines.append(f"⚠️ <b>{name}</b>\n    Grupo {html.escape(str(r['error']))}")
                 lines.append("")
                 continue
             dot = "⚪" if wr is None else "🟢" if wr >= 60 else "🟡" if wr >= 40 else "🔴"
