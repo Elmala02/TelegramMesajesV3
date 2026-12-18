@@ -99,6 +99,18 @@ class SignalReporter:
         self.feed = PriceFeed()
         self._titles = {}
         self._busy = asyncio.Lock()
+        self._tasks = set()  # reportes pedidos por comando que están en curso
+
+    async def cancel_all(self):
+        """/cancelar: detiene todos los reportes en curso."""
+        running = [t for t in self._tasks if not t.done()]
+        for t in running:
+            t.cancel()
+        if running:
+            await asyncio.gather(*running, return_exceptions=True)
+            await self._send(f"🛑 Cancelé {len(running)} reporte{'s' if len(running) != 1 else ''}. Ya puedes pedir otro.")
+        else:
+            await self._send("No hay ningún reporte en curso.")
 
     # ---------- arranque ----------
     def register(self):
@@ -111,7 +123,18 @@ class SignalReporter:
             text = (event.message.message or "").strip()
             if not text.startswith("/"):
                 return
-            asyncio.create_task(self.handle_command(text))
+            # Tras un reinicio Telegram entrega de golpe los comandos escritos mientras el bot estaba apagado: se ignoran
+            age = datetime.now(timezone.utc) - event.message.date
+            if age > timedelta(minutes=3):
+                logger.info(f"Reporte: comando viejo ignorado ({text}, hace {int(age.total_seconds())}s)")
+                return
+            cmd = text.lower().split()[0].lstrip("/").split("@")[0]
+            if cmd in ("cancelar", "cancel", "parar", "stop"):
+                await self.cancel_all()
+                return
+            task = asyncio.create_task(self.handle_command(text))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
         asyncio.create_task(self._daily_loop())
         asyncio.create_task(self._prefetch_loop())
@@ -177,6 +200,7 @@ class SignalReporter:
         "/dias 7 · los últimos 7 días\n"
         "/reporte 15/12 · un día\n"
         "/reporte 10/12 17/12 · entre dos fechas\n"
+        "/cancelar · detiene los reportes que se estén calculando\n"
         "/ayuda · esta lista"
     )
 
@@ -250,7 +274,11 @@ class SignalReporter:
     async def send_report(self, start, end, daily=False, title=None, auto=False):
         """start/end en hora de Colombia."""
         if self._busy.locked():
-            await self._send("⏳ Ya estoy armando otro reporte, en un momento sigo con este.")
+            if auto:
+                pass  # el automático espera su turno
+            else:
+                await self._send("⏳ Ya estoy armando un reporte. Espera a que termine y vuelve a pedir este.")
+                return
         async with self._busy:
             note = await self._send("⏳ Calculando reporte...")
             try:
@@ -260,6 +288,13 @@ class SignalReporter:
                     text += f"\n<i>{self.AUTO_TAG}. Escribe /ayuda para ver los comandos.</i>"
             except PriceUnavailable:
                 text = "⚠️ El proveedor de precios no respondió. Vuelve a intentar en unos minutos."
+            except asyncio.CancelledError:
+                if note:
+                    try:
+                        await note.edit("🛑 Reporte cancelado")
+                    except Exception:
+                        pass
+                raise
             if note:
                 try:
                     await note.delete()
@@ -294,6 +329,7 @@ class SignalReporter:
         return self._titles[key]
 
     async def _collect(self, start, end, note=None):
+        """1) lee los grupos, 2) baja los precios que hagan falta, 3) mide cada señal. Muestra el % en el mensaje ⏳."""
         start_utc = start.astimezone(timezone.utc)
         end_utc = end.astimezone(timezone.utc)
         eval_end = datetime.now(timezone.utc).timestamp()
@@ -301,26 +337,26 @@ class SignalReporter:
         sources = self._sources()
         progress = {"last_pct": -1, "last_ts": 0.0}
 
-        async def show(done_fraction, n_src, name):
-            """Edita el mensaje ⏳ con el porcentaje (máx. una vez cada 3 s para no molestar a Telegram)."""
+        async def show(pct, step, detail):
+            """Edita el mensaje ⏳ (máx. una vez cada 3 s para no molestar a Telegram)."""
             if not note:
                 return
-            pct = int(min(99, done_fraction * 100))
+            pct = int(max(0, min(99, pct)))
             now_ts = time.time()
             if pct == progress["last_pct"] or (now_ts - progress["last_ts"] < 3 and pct - progress["last_pct"] < 10):
                 return
             progress["last_pct"], progress["last_ts"] = pct, now_ts
-            filled = pct // 10
-            bar = "▓" * filled + "░" * (10 - filled)
+            bar = "▓" * (pct // 10) + "░" * (10 - pct // 10)
             try:
-                await note.edit(f"⏳ Calculando reporte... <b>{pct}%</b>\n{bar}\nGrupo {n_src} de {len(sources)}: {html.escape(name)}",
-                                parse_mode="html")
+                await note.edit(f"⏳ {step}... <b>{pct}%</b>\n{bar}\n{html.escape(detail)}", parse_mode="html")
             except Exception:
                 pass
 
+        # 1) Leer los grupos (0% - 15%)
+        groups = []
         for n_src, (key, cfg_list) in enumerate(sources, 1):
             name = await self._title(key, cfg_list)
-            await show((n_src - 1) / len(sources), n_src, name)
+            await show(15 * (n_src - 1) / len(sources), "Leyendo grupos", f"Grupo {n_src} de {len(sources)}: {name}")
             signals = []
 
             async def read_group():
@@ -351,15 +387,28 @@ class SignalReporter:
                 results.append({"name": name, "signals": [], "error": "no encontrado (la cuenta del bot no está en el grupo o cambió el ID)"})
                 continue
             signals.reverse()
-            signals = self._dedupe(signals)
-            for n_sig, s in enumerate(signals):
+            groups.append((name, self._dedupe(signals)))
+            await asyncio.sleep(0.3)
+
+        # 2) Bajar los precios (15% - 80%)
+        all_ts = [s["ts"] for _, sigs in groups for s in sigs]
+        if all_ts:
+            async def price_progress(done, total, label):
+                await show(15 + 65 * done / max(total, 1), "Bajando precios del oro", f"{label} ({done + 1} de {total})")
+            await self.feed.preload("XAUUSD", min(all_ts) - 86400, eval_end, price_progress)
+
+        # 3) Medir cada señal (80% - 99%)
+        total = max(len(all_ts), 1)
+        done = 0
+        for name, signals in groups:
+            for s in signals:
                 await self._evaluate(s, eval_end)
-                await show((n_src - 1 + (n_sig + 1) / len(signals)) / len(sources), n_src, name)
+                done += 1
+                await show(80 + 19 * done / total, "Midiendo señales", name)
             if not any(s.get("result") != "OTRO" for s in signals):
                 silent.append(name)
                 continue
             results.append({"name": name, "signals": signals, "error": None})
-            await asyncio.sleep(0.3)
         return results, silent
 
     @staticmethod

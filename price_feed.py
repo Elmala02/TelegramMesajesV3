@@ -175,6 +175,34 @@ class PriceFeed:
             d += timedelta(days=1)
         return out
 
+    async def preload(self, symbol, start_ts, end_ts, progress=None):
+        """Baja de una vez todo lo que falte entre start_ts y end_ts, avisando el avance con progress(hechos, total, texto)."""
+        now = datetime.now(timezone.utc)
+        end = min(datetime.fromtimestamp(end_ts, timezone.utc), now)
+        d = datetime.fromtimestamp(start_ts, timezone.utc).date()
+        units = []
+        while d <= end.date():
+            day_start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+            day_end = day_start + timedelta(days=1)
+            if (symbol, d.strftime("%Y-%m-%d")) in self._day_cache or day_start.weekday() == 5:
+                pass
+            elif day_end + timedelta(hours=1) < now:
+                units.append(("day", d, f"Día {d.day}/{d.month}"))
+            else:
+                h = day_start
+                while h < min(day_end, now):
+                    if (symbol, h.strftime("%Y-%m-%d %H")) not in self._hour_cache:
+                        units.append(("hour", h, f"Hoy {h.hour:02d}:00 UTC" if d == now.date() else f"{d.day}/{d.month} {h.hour:02d}:00 UTC"))
+                    h += timedelta(hours=1)
+            d += timedelta(days=1)
+        for i, (kind, val, label) in enumerate(units):
+            if progress:
+                await progress(i, len(units), label)
+            if kind == "day":
+                await self._day_candles(symbol, val)
+            else:
+                await self._hour_candles(symbol, val)
+
     async def prefetch(self, symbol):
         """Descarga en segundo plano lo que falte de hoy y ayer para que el reporte salga rápido."""
         now = datetime.now(timezone.utc)
