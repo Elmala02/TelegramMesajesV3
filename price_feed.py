@@ -7,6 +7,7 @@
 import asyncio
 import logging
 import lzma
+import os
 import struct
 import time
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,9 @@ import httpx
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://datafeed.dukascopy.com/datafeed"
+# Twelve Data (fuente principal si existe la variable TWELVEDATA_API_KEY en Render). Dukascopy queda de respaldo.
+TD_URL = "https://api.twelvedata.com/time_series"
+TD_SYMBOLS = {"XAUUSD": "XAU/USD", "XAGUSD": "XAG/USD"}
 POINT = {"XAUUSD": 1000.0, "XAGUSD": 1000.0}
 
 
@@ -35,6 +39,9 @@ class PriceFeed:
         self._lock = asyncio.Lock()
         self._last_request = 0.0
         self._client = None
+        self.td_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
+        self._td_last = 0.0
+        self._td_live = {}  # día en curso: (symbol, 'YYYY-MM-DD') -> (descargado_en, velas)
 
     # ---------- descarga ----------
     async def _get(self, path: str) -> bytes:
@@ -109,11 +116,63 @@ class PriceFeed:
             self._live_hour = {key: (time.time(), candles)}
         return candles
 
+    async def _td_day(self, symbol, day):
+        """Velas de 1 minuto de un día UTC desde Twelve Data (plan gratis: 8 consultas por minuto)."""
+        key = (symbol, day.strftime("%Y-%m-%d"))
+        live = self._td_live.get(key)
+        if live and time.time() - live[0] < 120:
+            return live[1]
+        async with self._lock:
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+            params = {
+                "symbol": TD_SYMBOLS[symbol], "interval": "1min", "timezone": "UTC", "order": "asc",
+                "outputsize": 5000,
+                "start_date": f"{key[1]} 00:00:00",
+                "end_date": (day + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
+            }
+            for attempt in range(3):
+                gap = 8.0 - (time.time() - self._td_last)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+                self._td_last = time.time()
+                # La clave va en un encabezado, no en la URL, para que no quede escrita en los logs de Render
+                r = await self._client.get(TD_URL, params=params, headers={"Authorization": f"apikey {self.td_key}"})
+                data = r.json()
+                if data.get("status") == "ok":
+                    break
+                code = data.get("code")
+                msg = str(data.get("message", ""))
+                if code == 400 and "no data" in msg.lower():
+                    data = {"values": []}  # fin de semana o día sin mercado
+                    break
+                if code == 429 and attempt < 2:
+                    logger.warning("Precios: Twelve Data pidió esperar (límite por minuto), reintento en 60s")
+                    await asyncio.sleep(60)
+                    continue
+                raise RuntimeError(f"Twelve Data {code}: {msg[:120]}")
+        candles = []
+        for v in data.get("values", []):
+            ts = datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+            candles.append((ts, float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"])))
+        day_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+        if day_end + timedelta(minutes=10) < datetime.now(timezone.utc):
+            self._day_cache[key] = candles
+            self._td_live.pop(key, None)
+        else:
+            self._td_live = {key: (time.time(), candles)}
+        return candles
+
     async def _day_candles(self, symbol, day):
-        """Velas de 1 minuto (BID) de un día UTC. Usa el archivo diario; si aún no existe, arma las velas con los ticks por hora."""
+        """Velas de 1 minuto de un día UTC. Primero Twelve Data; si no hay clave o falla, Dukascopy."""
         key = (symbol, day.strftime("%Y-%m-%d"))
         if key in self._day_cache:
             return self._day_cache[key]
+        if self.td_key and symbol in TD_SYMBOLS and day <= datetime.now(timezone.utc).date():
+            try:
+                return await self._td_day(symbol, day)
+            except Exception as e:
+                logger.warning(f"Precios: Twelve Data falló ({e}); se usa Dukascopy")
         now = datetime.now(timezone.utc)
         day_start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
         day_end = day_start + timedelta(days=1)
@@ -181,6 +240,12 @@ class PriceFeed:
         end = min(datetime.fromtimestamp(end_ts, timezone.utc), now)
         d = datetime.fromtimestamp(start_ts, timezone.utc).date()
         units = []
+        if self.td_key and symbol in TD_SYMBOLS:
+            # Con Twelve Data se baja un día entero por consulta
+            while d <= end.date():
+                if (symbol, d.strftime("%Y-%m-%d")) not in self._day_cache and d.weekday() != 5:
+                    units.append(("day", d, "Hoy" if d == now.date() else f"Día {d.day}/{d.month}"))
+                d += timedelta(days=1)
         while d <= end.date():
             day_start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
             day_end = day_start + timedelta(days=1)
