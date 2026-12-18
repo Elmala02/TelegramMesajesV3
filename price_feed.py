@@ -41,6 +41,7 @@ class PriceFeed:
         self._client = None
         self.td_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
         self._td_last = 0.0
+        self.source_name = "Twelve Data" if self.td_key else "Dukascopy"
         self._td_live = {}  # día en curso: (symbol, 'YYYY-MM-DD') -> (descargado_en, velas)
 
     # ---------- descarga ----------
@@ -173,6 +174,7 @@ class PriceFeed:
                 return await self._td_day(symbol, day)
             except Exception as e:
                 logger.warning(f"Precios: Twelve Data falló ({e}); se usa Dukascopy")
+                self.source_name = "Twelve Data y Dukascopy"
         now = datetime.now(timezone.utc)
         day_start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
         day_end = day_start + timedelta(days=1)

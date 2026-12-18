@@ -98,6 +98,7 @@ class SignalReporter:
         self.weekly_day = report_cfg.get("weekly_day", 6)
         self.feed = PriceFeed()
         self._titles = {}
+        self._parts = {}  # "origen → destino" -> (origen, destino)
         self._busy = asyncio.Lock()
         self._tasks = set()  # reportes pedidos por comando que están en curso
 
@@ -325,7 +326,9 @@ class SignalReporter:
             except Exception:
                 pass
             dest = cfg_list[0].get('name', '')
-            self._titles[key] = f"{name} → {dest}" if name else dest or str(key)
+            full = f"{name} → {dest}" if name else dest or str(key)
+            self._titles[key] = full
+            self._parts[full] = (name or dest or str(key), dest if name else "")
         return self._titles[key]
 
     async def _collect(self, start, end, note=None):
@@ -380,11 +383,11 @@ class SignalReporter:
                 await asyncio.wait_for(read_group(), timeout=120)
             except asyncio.TimeoutError:
                 logger.warning(f"Reporte: {key} tardó demasiado en leerse, se salta")
-                results.append({"name": name, "signals": [], "error": "tardó demasiado en responder"})
+                results.append({"name": name, "signals": [], "error": "Telegram tardó demasiado"})
                 continue
             except Exception as e:
                 logger.warning(f"Reporte: no se pudo leer {key}: {e}")
-                results.append({"name": name, "signals": [], "error": "no encontrado (la cuenta del bot no está en el grupo o cambió el ID)"})
+                results.append({"name": name, "signals": [], "error": "no encontrado (¿el bot salió del grupo?)"})
                 continue
             signals.reverse()
             groups.append((name, self._dedupe(signals)))
@@ -489,71 +492,100 @@ class SignalReporter:
             s["result"] = "ABIERTA"
 
     # ---------- texto ----------
+    SEP = "━━━━━━━━━━━━━━"
+
     def _render(self, results, silent, start, end, daily, title):
+        """Texto del reporte en HTML. Líneas cortas para que se vea bien también en el celular."""
+        def src(name):
+            return html.escape(self._parts.get(name, (name, ""))[0])
+
+        def dest(name):
+            return html.escape(self._parts.get(name, ("", ""))[1])
+
         if daily:
-            header = f"📊 <b>REPORTE DIARIO · {self._fmt_day(start.date())}</b>"
+            lines = [f"📊 <b>REPORTE DIARIO · {self._fmt_day(start.date())}</b>"]
         else:
             last = (end - timedelta(seconds=1)).date()
-            header = f"📊 <b>{title or 'REPORTE'} · {self._fmt_short(start.date())} – {self._fmt_short(last)}</b>"
-        lines = [header, ""]
+            lines = [f"📊 <b>{title or 'REPORTE'}</b>",
+                     f"🗓 {self._fmt_short(start.date())} – {self._fmt_short(last)} {last.year}"]
 
-        rows = []
+        rows, errors = [], []
         tot = {"n": 0, "tp": 0, "sl": 0, "open": 0}
         for r in results:
-            r["signals"] = [s for s in r["signals"] if s.get("result") != "OTRO"]
-            sigs = [s for s in r["signals"] if s.get("result") != "NO_MEDIDA"]
-            other = len(r["signals"]) - len(sigs)
-            tp = sum(1 for s in sigs if s["result"] == "TP")
-            sl = sum(1 for s in sigs if s["result"] == "SL")
-            op = sum(1 for s in sigs if s["result"] == "ABIERTA")
-            na = sum(1 for s in sigs if s["result"] == "NO_ACTIVADA")
-            wr = tp / (tp + sl) * 100 if tp + sl else None
-            rows.append((r, sigs, other, tp, sl, op, na, wr))
-            tot["n"] += len(sigs)
-            tot["tp"] += tp
-            tot["sl"] += sl
-            tot["open"] += op
-
-        rows.sort(key=lambda x: (x[7] is None, -(x[7] or 0), -x[3]))
-        for r, sigs, other, tp, sl, op, na, wr in rows:
-            name = html.escape(r["name"])
             if r.get("error"):
-                lines.append(f"⚠️ <b>{name}</b>\n    Grupo {html.escape(str(r['error']))}")
-                lines.append("")
+                errors.append(r)
                 continue
-            dot = "⚪" if wr is None else "🟢" if wr >= 60 else "🟡" if wr >= 40 else "🔴"
-            parts = [f"{len(sigs)} señal{'es' if len(sigs) != 1 else ''}", f"✅ {tp} TP", f"❌ {sl} SL"]
-            if op:
-                parts.append(f"⏳ {op} abierta{'s' if op != 1 else ''}")
-            if na:
-                parts.append(f"⏸ {na} sin activar")
-            if wr is not None:
-                parts.append(f"<b>{wr:.0f}%</b>")
-            lines.append(f"{dot} <b>{name}</b>\n    " + " · ".join(parts))
-            if other:
-                lines.append(f"    ({other} no medida{'s' if other != 1 else ''}: no se pudo leer bien)")
-            if daily:
-                for s in r["signals"]:
-                    lines.append("    " + self._fmt_signal(s))
-            lines.append("")
+            r["signals"] = [x for x in r["signals"] if x.get("result") != "OTRO"]
+            sigs = [x for x in r["signals"] if x.get("result") != "NO_MEDIDA"]
+            row = {
+                "r": r,
+                "n": len(sigs),
+                "unread": len(r["signals"]) - len(sigs),
+                "tp": sum(1 for x in sigs if x["result"] == "TP"),
+                "sl": sum(1 for x in sigs if x["result"] == "SL"),
+                "open": sum(1 for x in sigs if x["result"] == "ABIERTA"),
+                "na": sum(1 for x in sigs if x["result"] == "NO_ACTIVADA"),
+            }
+            closed = row["tp"] + row["sl"]
+            row["wr"] = row["tp"] / closed * 100 if closed else None
+            rows.append(row)
+            for k in ("n", "tp", "sl", "open"):
+                tot[k] += row[k]
+        rows.sort(key=lambda x: (x["wr"] is None, -(x["wr"] or 0), -x["tp"]))
 
-        if silent:
-            lines.append("💤 Sin señales: " + ", ".join(html.escape(n) for n in silent))
-            lines.append("")
-
+        # Resumen general
         closed = tot["tp"] + tot["sl"]
-        summary = f"<b>Total:</b> {tot['n']} señales · ✅ {tot['tp']} TP · ❌ {tot['sl']} SL"
+        lines += ["", "<b>RESUMEN</b>", f"📨 {tot['n']} señales"]
+        res = f"✅ {tot['tp']} TP · ❌ {tot['sl']} SL"
         if tot["open"]:
-            summary += f" · ⏳ {tot['open']} abiertas"
+            res += f" · ⏳ {tot['open']}"
+        lines.append(res)
         if closed:
-            summary += f" · <b>{tot['tp'] / closed * 100:.0f}%</b>"
-        lines.append(summary)
-        ranked = [x for x in rows if x[7] is not None and x[3] + x[4] >= 1]
+            lines.append(f"📈 Efectividad: <b>{tot['tp'] / closed * 100:.0f}%</b>")
+        ranked = [x for x in rows if x["wr"] is not None]
         if len(ranked) >= 2:
-            lines.append(f"🏆 Mejor: {html.escape(ranked[0][0]['name'])}")
-            lines.append(f"⚠️ Peor: {html.escape(ranked[-1][0]['name'])}")
-        lines.append("")
-        lines.append("<i>Precio: XAUUSD de Dukascopy, medido desde que llegó la señal. Si tocó TP1 cuenta como TP aunque luego toque SL.</i>")
+            lines.append(f"🏆 Mejor: {src(ranked[0]['r']['name'])}")
+            lines.append(f"⚠️ Peor: {src(ranked[-1]['r']['name'])}")
+
+        # Ranking por grupo
+        if rows:
+            lines += [self.SEP, "<b>RANKING POR GRUPO</b>"]
+        medals = ["🥇", "🥈", "🥉"]
+        for i, row in enumerate(rows):
+            name = row["r"]["name"]
+            pos = medals[i] if i < 3 and row["wr"] is not None else f"{i + 1}."
+            block = ["", f"{pos} <b>{src(name)}</b>"]
+            if dest(name):
+                block.append(f"↳ {dest(name)}")
+            if row["wr"] is not None:
+                green = int(row["wr"] // 10)
+                block.append("🟩" * green + "🟥" * (10 - green) + f" <b>{row['wr']:.0f}%</b>")
+            block.append(f"✅ {row['tp']} TP · ❌ {row['sl']} SL · {row['n']} señal{'es' if row['n'] != 1 else ''}")
+            extra = []
+            if row["open"]:
+                extra.append(f"⏳ {row['open']} abierta{'s' if row['open'] != 1 else ''}")
+            if row["na"]:
+                extra.append(f"⏸ {row['na']} sin activar")
+            if row["unread"]:
+                extra.append(f"❔ {row['unread']} sin leer")
+            if extra:
+                block.append(" · ".join(extra))
+            if daily:
+                for x in row["r"]["signals"]:
+                    block.append("   " + self._fmt_signal(x))
+            lines += block
+
+        # Grupos sin señales y con problemas
+        if silent or errors:
+            lines.append(self.SEP)
+        if silent:
+            lines += ["", "💤 <b>Sin señales</b>"] + [f"• {src(n)}" for n in silent]
+        if errors:
+            lines += ["", "🚫 <b>No se pudieron leer</b>"]
+            for r in errors:
+                lines.append(f"• {src(r['name'])}: {html.escape(str(r['error']))}")
+
+        lines += ["", f"<i>ℹ️ Precio XAUUSD de {self.feed.source_name}. Si tocó TP1 cuenta como TP aunque luego toque SL.</i>"]
         return "\n".join(lines)
 
     def _fmt_signal(self, s):
@@ -568,7 +600,8 @@ class SignalReporter:
             "NO_ACTIVADA": "⏸ no se activó",
             "NO_MEDIDA": "➖ no medida",
         }.get(res, res)
-        return f"{t} {s['direction']}{price} → {tag}"
+        arrow = "🔼" if s["direction"] == "BUY" else "🔽"
+        return f"{t} {arrow} {s['direction']}{price} → {tag}"
 
     def _fmt_day(self, d):
         return f"{WEEKDAYS[d.weekday()]} {d.day} {MONTHS[d.month - 1]} {d.year}"
