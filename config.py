@@ -44,23 +44,46 @@ REPLICATION_MAP = {
         # {"dest": -1003797962974, "topic": 9585, "name": "Mr Golden", "priority": 1, "allow_media": True}, # Pausado: BALANCE ÉLITE / MIZAN PRIME TRADERS (-1001484000474) es ahora el nuevo Mr Golden
         # {"dest": -1004351918395, "name": "NASR", "priority": 1, "allow_media": True} # Destino anterior pausado
     ],
-    "@NeuralTradeML_Bot": [
+    # NeuralTrade nuevo: bot Zenith33 (ID 8846171549). Se pide el panel con /signal y se actualiza con "ACTUALIZAR".
+    # Solo se envía con "Estado de Entrada" en 🟢 y Confianza de 70% o más. Se quita el nombre Zenith33 y "Control en Vivo".
+    8846171549: [
         {
             "dest": -1004454156723,
-            "name": "NeuralTradeML",
+            "name": "NeuralTrade (Zenith33)",
             "priority": 1,
             "allow_media": False,
             "edit_as_new": True,
             "timeframe_cycle": True,
-            "refresh_button_text": "REFRESH",
+            "panel_command": "/signal",
+            "refresh_button_text": "ACTUALIZAR",
             "require_green_indicator": True,
             "min_direction_confidence": 70,
             "target_asset_button": "XAUUSD",
             "header": "👑 **CLUB 10M | SEÑAL VIP** 👑",
+            "zenith_format": True,
+            "no_translate": True,
             "skip_promo_filters": True,
             "incoming_only": True
         }
     ],
+    # NeuralTrade anterior (@NeuralTradeML_Bot): dejó de responder, reemplazado por Zenith33
+    # "@NeuralTradeML_Bot": [
+    #     {
+    #         "dest": -1004454156723,
+    #         "name": "NeuralTradeML",
+    #         "priority": 1,
+    #         "allow_media": False,
+    #         "edit_as_new": True,
+    #         "timeframe_cycle": True,
+    #         "refresh_button_text": "REFRESH",
+    #         "require_green_indicator": True,
+    #         "min_direction_confidence": 70,
+    #         "target_asset_button": "XAUUSD",
+    #         "header": "👑 **CLUB 10M | SEÑAL VIP** 👑",
+    #         "skip_promo_filters": True,
+    #         "incoming_only": True
+    #     }
+    # ],
     -1001754381715: [
         {"dest": -1003706226109, "name": "Gold Trigger", "priority": 1, "allow_media": False}
     ],

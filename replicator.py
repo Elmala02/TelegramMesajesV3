@@ -59,6 +59,7 @@ class TelegramReplicator:
         # Chats de bots con un ciclo de refresh en curso: sus eventos se ignoran porque el ciclo envía el resultado final
         self._refreshing_chats = set()
         self._last_start_sent_ts = {}
+        self._start_failures = {}  # /start seguidos sin respuesta por bot
         self._last_panel_text = {}
 
         # Diccionario de reemplazos manuales específicos
@@ -836,7 +837,7 @@ class TelegramReplicator:
     DUPLICATE_ID_WINDOW = 3600   # segundos: Telethon puede entregar dos veces el mismo mensaje (mismo ID)
     DUPLICATE_TEXT_WINDOW = 120  # segundos: el origen publica el mismo texto dos veces seguidas (distinto ID)
 
-    def _drop_duplicates(self, message, configs: list) -> list:
+    def _drop_duplicates(self, message, configs: list, quiet: bool = False) -> list:
         """
         Devuelve solo los destinos a los que este mensaje nuevo no se ha enviado ya.
         El texto repetido NO se descarta si el destino recibe multimedia y el mensaje la trae
@@ -856,6 +857,8 @@ class TelegramReplicator:
             check_text = bool(text) and not (message.media and c.get('allow_media', False))
             same_text = check_text and now - self._seen_new_messages.get(text_key, 0.0) < self.DUPLICATE_TEXT_WINDOW
             if same_id or same_text:
+                if quiet and same_id:
+                    continue  # el vigilante revisa mensajes ya enviados todo el tiempo: no llenar el log
                 reason = "mismo ID recibido dos veces" if same_id else "mismo texto repetido por el origen"
                 logger.info(f"Duplicado: Msg {message.id} de {message.chat_id} omitido para {c.get('dest')} ({reason}).")
                 continue
@@ -897,7 +900,14 @@ class TelegramReplicator:
             return False, "Texto vacío"
 
         first_lines = "\n".join(text.strip().splitlines()[:3]).upper()
-        if config.get('require_green_indicator'):
+        estado_m = re.search(r'Estado\s*de\s*Entrada[^\n]*', text, re.I)
+        if config.get('require_green_indicator') and estado_m:
+            # Panel nuevo (Zenith33): el color está en la línea "Estado de Entrada: 🟢 ..."
+            estado = estado_m.group(0)
+            if '🟢' not in estado:
+                det = "🟡 (Amarillo)" if '🟡' in estado else "🔴 (Rojo)" if '🔴' in estado else "sin 🟢"
+                return False, f"Estado de entrada no es verde (detectado: {det})"
+        elif config.get('require_green_indicator'):
             has_green = '🟢' in first_lines or 'CONDICIONES CUMPLIDAS' in first_lines
             is_yellow = '🟡' in first_lines or 'WITHIN LIMITS' in first_lines or 'DENTRO DE LÍMITES' in first_lines or 'DENTRO DE LIMITES' in first_lines
             if is_yellow or not has_green:
@@ -908,6 +918,8 @@ class TelegramReplicator:
         if min_conf is not None:
             # El valor suele venir en negrita ("Direction Confidence: **75%**"): se aceptan * y _ antes del número
             conf_m = re.search(r'(?:Direction\s*Confidence|Confianza\s*en\s*la\s*direcci[óo]n)[:\s*_]*(\d+)', text, re.I)
+            if not conf_m:
+                conf_m = re.search(r'\bConfianza[:\s*_]*(\d+)\s*%', text, re.I)  # panel nuevo: "Confianza: 65%"
             if not conf_m:
                 return False, "No se detectó porcentaje de 'Direction Confidence'"
             conf_val = int(conf_m.group(1))
@@ -978,6 +990,8 @@ class TelegramReplicator:
             self._refreshing_chats.discard(str(chat_id))
 
     START_COOLDOWN = 600  # segundos mínimos entre dos /start al mismo bot
+    START_MAX_FAILS = 3   # tras 3 /start sin respuesta seguidos...
+    START_LONG_PAUSE = 3 * 3600  # ...se espera 3 horas antes de volver a intentar
 
     async def _find_bot_panel(self, source_key, min_id=0):
         """Devuelve el mensaje más reciente del bot que tenga botones (el panel), o None."""
@@ -988,24 +1002,41 @@ class TelegramReplicator:
 
     async def _request_new_panel(self, source_key, reason, source_name):
         """Envía /start al bot y espera el panel nuevo. Devuelve None si no llega."""
+        cfgs = self.replication_map.get(source_key) or []
+        cfgs = cfgs if isinstance(cfgs, list) else [cfgs]
+        command = next((c.get('panel_command') for c in cfgs if c.get('panel_command')), '/start')
         now = time.time()
-        if now - self._last_start_sent_ts.get(str(source_key), 0.0) < self.START_COOLDOWN:
-            logger.info(f"{reason} ({source_name}): Ya se envió /start hace poco, se espera a la próxima consulta.")
+        key = str(source_key)
+        fails = self._start_failures.get(key, 0)
+        cooldown = self.START_LONG_PAUSE if fails >= self.START_MAX_FAILS else self.START_COOLDOWN
+        wait = cooldown - (now - self._last_start_sent_ts.get(key, 0.0))
+        if wait > 0:
+            if fails >= self.START_MAX_FAILS:
+                logger.info(f"{reason} ({source_name}): El bot no responde desde hace {fails} intentos. "
+                            f"Próximo {command} en {int(wait // 60)} min (para no llenarlo de mensajes).")
+            else:
+                logger.info(f"{reason} ({source_name}): Ya se envió {command} hace poco, se espera a la próxima consulta.")
             return None
-        self._last_start_sent_ts[str(source_key)] = now
-        logger.info(f"{reason} ({source_name}): El panel no responde. Enviando /start para pedir uno nuevo...")
+        self._last_start_sent_ts[key] = now
+        logger.info(f"{reason} ({source_name}): El panel no responde. Enviando {command} para pedir uno nuevo...")
         try:
-            sent = await self.client.send_message(source_key, '/start')
+            sent = await self.client.send_message(source_key, command)
         except Exception as e_start:
-            logger.error(f"{reason} ({source_name}): No se pudo enviar /start: {e_start}")
+            logger.error(f"{reason} ({source_name}): No se pudo enviar {command}: {e_start}")
             return None
         for _ in range(10):
             await asyncio.sleep(2)
             panel = await self._find_bot_panel(source_key, min_id=sent.id)
             if panel and not self._is_loading_placeholder(panel.text or ""):
                 logger.info(f"{reason} ({source_name}): Panel nuevo recibido (Msg {panel.id}).")
+                self._start_failures[key] = 0
                 return panel
-        logger.warning(f"{reason} ({source_name}): El bot no respondió a /start.")
+        self._start_failures[key] = fails + 1
+        if fails + 1 == self.START_MAX_FAILS:
+            logger.warning(f"{reason} ({source_name}): El bot no respondió a {command} por {self.START_MAX_FAILS}ª vez seguida. "
+                           f"Se pausa el {command} por {self.START_LONG_PAUSE // 3600} horas.")
+        else:
+            logger.warning(f"{reason} ({source_name}): El bot no respondió a {command}.")
         return None
 
     async def _refresh_panel(self, source_key, target_msg, refresh_cfgs, reason, override_tf=None):
@@ -1222,6 +1253,51 @@ class TelegramReplicator:
             await asyncio.sleep(0.5)
         logger.info(f"Recuperación: terminada. {recovered} mensajes revisados.")
 
+    WATCHDOG_INTERVAL = 150  # segundos entre revisiones
+    WATCHDOG_MIN_AGE = 30    # solo mensajes de hace más de 30 s (los recientes los maneja el aviso normal)
+
+    async def _watchdog_loop(self):
+        """
+        Respaldo por si Telegram no avisa de un mensaje nuevo (pasa con canales grandes):
+        cada pocos minutos revisa los últimos mensajes de cada origen y envía los que se hayan escapado.
+        """
+        await asyncio.sleep(self.WATCHDOG_INTERVAL)
+        last_ids = {}
+        since = PROCESS_START_TS - self.RECOVERY_MARGIN
+        while True:
+            reviewed = set()
+            for source_key, cfgs in list(self.replication_map.items()):
+                cfg_list = cfgs if isinstance(cfgs, list) else [cfgs]
+                cfg_list = [c for c in cfg_list if not (c.get('edit_as_new') or c.get('timeframe_cycle') or c.get('auto_refresh_minutes'))]
+                if not cfg_list or id(cfgs) in reviewed:
+                    continue
+                reviewed.add(id(cfgs))
+                try:
+                    pending = []
+                    cutoff = time.time() - self.WATCHDOG_MIN_AGE
+                    async for msg in self.client.iter_messages(source_key, limit=15, min_id=last_ids.get(id(cfgs), 0)):
+                        if msg.date.timestamp() < since:
+                            break
+                        if msg.date.timestamp() > cutoff:
+                            continue  # muy reciente: se revisa en la próxima vuelta
+                        pending.append(msg)
+                    for msg in reversed(pending):
+                        last_ids[id(cfgs)] = max(last_ids.get(id(cfgs), 0), msg.id)
+                        valid = [
+                            c for c in cfg_list
+                            if self.is_in_schedule(c.get('schedule'))
+                            and self._matches_source_topic(msg, c)
+                            and not (c.get('incoming_only') and getattr(msg, 'out', False))
+                        ]
+                        valid = self._drop_duplicates(msg, valid, quiet=True) if valid else []
+                        if valid:
+                            logger.warning(f"Vigilante: Msg {msg.id} de {source_key} no llegó por aviso de Telegram. Se envía ahora.")
+                            await self.process_message(msg, valid[0].get('priority', 99), valid, recovering=True)
+                except Exception as e:
+                    logger.debug(f"Vigilante: no se pudo revisar {source_key}: {e}")
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(self.WATCHDOG_INTERVAL)
+
     async def _already_in_destination(self, dest_id, topic_id, text, source_msg) -> bool:
         """Comprueba si el destino ya recibió este mensaje antes del reinicio (compara texto y cifras)."""
         def clean(t):
@@ -1381,6 +1457,8 @@ class TelegramReplicator:
 
         # Recuperar lo publicado durante el reinicio (los mensajes en vivo ya se están escuchando)
         recovery_task = asyncio.create_task(self._recover_missed_messages())
+        # Vigilante: revisa cada pocos minutos si Telegram dejó de avisar algún mensaje
+        asyncio.create_task(self._watchdog_loop())
 
         # Reporte diario de TP/SL por grupo origen (si falla, el replicador sigue normal)
         try:
@@ -1666,6 +1744,31 @@ class TelegramReplicator:
                 lines.append(f"TP{i}: {self.clean_num(tp_val)}")
                 
         return "\n".join(lines)
+
+    def format_zenith_panel(self, text: str) -> str:
+        """Panel del bot Zenith33 (nuevo NeuralTrade): quita el nombre del bot y el bloque 'Control en Vivo'."""
+        if not text:
+            return text
+        out, skipping = [], False
+        for line in text.split("\n"):
+            plain = re.sub(r'[*_`]', '', line)
+            if re.search(r'zenith', plain, re.I) and not out:
+                # "⚡ Zenith33 — XAU/USD (M15)" -> "💎 XAU/USD (M15)"
+                m = re.search(r'[—–-]\s*(.+)$', plain)
+                out.append(f"💎 **{m.group(1).strip()}**" if m else "")
+                continue
+            if re.search(r'Control\s*en\s*Vivo', plain, re.I):
+                skipping = True
+                continue
+            if skipping:
+                if not plain.strip():
+                    skipping = False
+                continue
+            out.append(line)
+        cleaned = "\n".join(out)
+        cleaned = re.sub(r'\*{0,2}_{0,2}Zenith\s*33_{0,2}\*{0,2}', '', cleaned, flags=re.I)
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+        return cleaned
 
     def format_neuraltrade_club10(self, text: str) -> str:
         """Formatea señales de NeuralTradeML / Mind con el estilo completo, decorado y elegante de CLUB 10M."""
@@ -2177,6 +2280,8 @@ class TelegramReplicator:
             if not text_filtered:
                 logger.info(f"Pipeline: Mensaje {msg_id} descartado por filtros manuales.")
                 return
+        if text_filtered and any(c.get('zenith_format') for c in configs):
+            text_filtered = self.format_zenith_panel(text_filtered)
 
         # Comprobar si algún destino tiene habilitado club10_style (ej. NeuralTradeML)
         neural_club10_text = None
@@ -2206,6 +2311,8 @@ class TelegramReplicator:
         if has_standard_dest:
             if neural_club10_text and all(c.get('club10_style', False) for c in configs):
                 standard_text = neural_club10_text
+            elif all(c.get('no_translate', False) for c in configs):
+                standard_text = text_filtered
             else:
                 logger.info("Pipeline: Usando traducción ASÍNCRONA estándar para destinos regulares...")
                 std_res = await self.smart_fragment_translation_async(text_filtered)
