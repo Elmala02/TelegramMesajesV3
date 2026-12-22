@@ -122,6 +122,7 @@ REPLICATION_MAP = {
             "priority": 1,
             "allow_media": True,
             "allow_video": False,
+            "allow_audio": False,  # Sin notas de voz ni audios
             "enable_face_detection": True,  # No filtrar rostros: mantener esta línea si las señales se mudan a otro grupo
             "source_topic": 8,  # Tema "Mcgarry and Gunter VIP" (web.telegram.org/a/#-1002385852838_8)
             "source_topic_name": "Mcgarry and Gunter VIP"

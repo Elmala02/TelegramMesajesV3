@@ -1751,7 +1751,10 @@ class TelegramReplicator:
             return text
         out, skipping = [], False
         for line in text.split("\n"):
-            plain = re.sub(r'[*_`]', '', line)
+            # El bot escribe su nombre con letras decoradas (𝙕𝙚𝙣𝙞𝙩𝙝𝟯𝟯): NFKC las vuelve letras normales
+            plain = unicodedata.normalize('NFKC', re.sub(r'[*_`]', '', line))
+            if re.search(r'zenith', plain, re.I):
+                line = re.sub(r'\s*Zenith\s*33\s*', ' ', unicodedata.normalize('NFKC', line), flags=re.I)
             if re.search(r'zenith', plain, re.I) and not out:
                 # "⚡ Zenith33 — XAU/USD (M15)" -> "💎 XAU/USD (M15)"
                 m = re.search(r'[—–-]\s*(.+)$', plain)
@@ -2168,6 +2171,23 @@ class TelegramReplicator:
             return True
         return False
 
+    def _is_audio_message(self, message: Message) -> bool:
+        """Determina si el mensaje es una nota de voz, un audio o un documento de audio."""
+        if getattr(message, 'voice', None) or getattr(message, 'audio', None):
+            return True
+        doc = getattr(message, 'document', None)
+        if doc and (getattr(doc, 'mime_type', '') or '').startswith('audio/'):
+            return True
+        return False
+
+    def _media_blocked(self, message: Message, config: dict) -> bool:
+        """True si el destino no acepta este tipo de archivo (videos con allow_video=False, audios con allow_audio=False)."""
+        if config.get('allow_video') is False and self._is_video_message(message):
+            return True
+        if config.get('allow_audio') is False and self._is_audio_message(message):
+            return True
+        return False
+
     def _contains_prohibited_promo_terms(self, text: str) -> str:
         """Devuelve el motivo si el texto contiene términos prohibidos (pagos/wallet/VIP OPEN/miembros/servicio/administración/cuentas), o None."""
         if not text:
@@ -2216,10 +2236,9 @@ class TelegramReplicator:
         msg_id = message.id
         original_text = self.normalize_text(message.text or "")
         
-        # Verificar si al menos un destino permite multimedia si no hay texto (respetando exclusión de videos)
-        is_video = self._is_video_message(message)
+        # Verificar si al menos un destino permite multimedia si no hay texto (respetando exclusión de videos y audios)
         any_media_allowed = any(
-            c.get('allow_media') and not (is_video and c.get('allow_video') is False)
+            c.get('allow_media') and not self._media_blocked(message, c)
             for c in configs
         )
         if not original_text and not (message.media and any_media_allowed):
@@ -2377,9 +2396,8 @@ class TelegramReplicator:
             # Anteponer prefijo al texto si está definido
             text_to_send = f"{prefix}\n\n{dest_final_text}".strip() if prefix and dest_final_text else dest_final_text
 
-            # Comprobar restricciones multimedia (ej: allow_media=True pero allow_video=False)
-            allow_video = config.get('allow_video', True)
-            media_allowed_for_dest = allow_media and not (is_video and allow_video is False)
+            # Comprobar restricciones multimedia (ej: allow_media=True pero allow_video/allow_audio=False)
+            media_allowed_for_dest = allow_media and not self._media_blocked(message, config)
             file_to_send = message.media if media_allowed_for_dest and not drop_image else None
 
             # Si el destino no permite este archivo multimedia y el mensaje es solo media (sin texto), saltar
