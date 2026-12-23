@@ -1293,10 +1293,39 @@ class TelegramReplicator:
                         if valid:
                             logger.warning(f"Vigilante: Msg {msg.id} de {source_key} no llegó por aviso de Telegram. Se envía ahora.")
                             await self.process_message(msg, valid[0].get('priority', 99), valid, recovering=True)
+                    await self._watchdog_check_edits(source_key)
                 except Exception as e:
                     logger.debug(f"Vigilante: no se pudo revisar {source_key}: {e}")
                 await asyncio.sleep(0.5)
             await asyncio.sleep(self.WATCHDOG_INTERVAL)
+
+    async def _watchdog_check_edits(self, source_key):
+        """
+        Telegram tampoco avisa siempre de las ediciones: se revisan los mensajes enviados hace poco (los que siguen
+        en el cache) y, si el texto del origen cambió, se corrige la réplica.
+        """
+        if not isinstance(source_key, int):
+            return
+        ids = message_cache.recent_ids_for(source_key)
+        if not ids:
+            return
+        msgs = await self.client.get_messages(source_key, ids=ids)
+        for msg in msgs or []:
+            if not msg or not msg.edit_date:
+                continue
+            mappings = message_cache.get_message(msg.chat_id, msg.id) or []
+            new_text = self.normalize_text(msg.text or "").strip()
+            if new_text and any(m.get('source_text', '').strip() != new_text for m in mappings):
+                # Cada versión del texto se intenta una sola vez (si la edición se descarta por filtros, no se insiste)
+                tried = self.__dict__.setdefault('_watchdog_edits_tried', set())
+                attempt = (msg.chat_id, msg.id, new_text)
+                if attempt in tried:
+                    continue
+                if len(tried) > 500:
+                    tried.clear()
+                tried.add(attempt)
+                logger.warning(f"Vigilante: la edición del Msg {msg.id} de {source_key} no llegó por aviso de Telegram. Se corrige ahora.")
+                await self.handle_message_edit(msg)
 
     async def _already_in_destination(self, dest_id, topic_id, text, source_msg) -> bool:
         """Comprueba si el destino ya recibió este mensaje antes del reinicio (compara texto y cifras)."""

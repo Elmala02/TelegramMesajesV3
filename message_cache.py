@@ -80,6 +80,12 @@ def get_message(source_chat_id, original_id):
     return _cache.get(_make_key(source_chat_id, original_id))
 
 
+def recent_ids_for(source_chat_id):
+    """IDs de los mensajes de este chat de origen que siguen en el cache (enviados hace menos de 10 min)."""
+    prefix = f"{int(source_chat_id)}:"
+    return [int(k.split(":", 1)[1]) for k in list(_cache.keys()) if k.startswith(prefix)]
+
+
 def clean_cache():
     """Limpia los mensajes que han superado el tiempo de expiración."""
     global _cache
