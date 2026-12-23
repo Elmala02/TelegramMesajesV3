@@ -117,8 +117,9 @@ REPLICATION_MAP = {
     ],
     -1002385852838: [
         {
-            "dest": -1005741066435,
-            "name": "OMEGA GOLD 🪙🔥",
+            "dest": -1003797962974,  # Antes OMEGA GOLD (-1005741066435)
+            "topic": 4423,  # Tema de MR GOOD LUCK (web.telegram.org/a/#-1003797962974_4423)
+            "name": "MR GOOD LUCK 🍀",
             "priority": 1,
             "allow_media": True,
             "allow_video": False,
