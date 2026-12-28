@@ -14,6 +14,7 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 from langdetect import detect, DetectorFactory
 DetectorFactory.seed = 0
 from telethon import TelegramClient, events
+from telethon.errors import RPCError, FloodWaitError
 from telethon.tl.types import Message
 from config import PROMO_TRIGGERS
 import message_cache
@@ -56,6 +57,8 @@ class TelegramReplicator:
         self._last_edit_as_new_dedupe = {}
         # Mensajes nuevos ya vistos (por ID y por texto) para no replicar duplicados: {clave: timestamp}
         self._seen_new_messages = {}
+        # Álbumes que se están juntando: {(chat, grouped_id): {id: mensaje}}
+        self._open_albums = {}
         # Chats de bots con un ciclo de refresh en curso: sus eventos se ignoran porque el ciclo envía el resultado final
         self._refreshing_chats = set()
         self._last_start_sent_ts = {}
@@ -879,6 +882,51 @@ class TelegramReplicator:
             result.append(c)
         return result
 
+    ALBUM_WAIT = 2.0  # segundos que se espera a que lleguen las demás fotos del álbum
+
+    async def _handle_album(self, message, configs: list, recovering: bool = False):
+        """
+        Un álbum llega como varios mensajes con el mismo grouped_id: se juntan y se envían como un solo álbum.
+        Además se piden a Telegram los mensajes vecinos, por si no avisó de alguna de las fotos.
+        """
+        key = (message.chat_id, message.grouped_id)
+        if key in self._open_albums:
+            self._open_albums[key][message.id] = message
+            return
+        items = self._open_albums[key] = {message.id: message}
+        try:
+            if not recovering:
+                await asyncio.sleep(self.ALBUM_WAIT)
+            try:
+                ids = list(range(max(1, message.id - 9), message.id + 10))  # un álbum tiene 10 archivos como máximo
+                for m in await self.client.get_messages(message.chat_id, ids=ids) or []:
+                    if m and getattr(m, 'grouped_id', None) == message.grouped_id:
+                        items[m.id] = m
+            except Exception as e:
+                logger.warning(f"Álbum: no se pudieron consultar las demás fotos del Msg {message.id}: {e}")
+
+            fresh = []
+            for _, m in sorted(items.items()):
+                valid = self._drop_duplicates(m, configs, quiet=True)
+                if valid:
+                    fresh.append((m, valid))
+            if not fresh:
+                return
+            if recovering:
+                logger.warning(f"Vigilante: álbum de {message.chat_id} con {len(fresh)} archivo(s) sin enviar "
+                               f"(Msg {fresh[0][0].id}). Se envía ahora.")
+            with_text = [f for f in fresh if (f[0].text or "").strip()]
+            if len(fresh) == 1 or len(with_text) > 1:
+                # Una sola foto, o cada foto con su propio texto: se envían por separado
+                for m, valid in fresh:
+                    await self.process_message(m, valid[0].get('priority', 99), valid, recovering=recovering)
+                return
+            main, valid = with_text[0] if with_text else fresh[0]
+            await self.process_message(main, valid[0].get('priority', 99), valid, recovering=recovering,
+                                       album=[m for m, _ in fresh])
+        finally:
+            self._open_albums.pop(key, None)
+
     async def _get_configs_for_event(self, event):
         chat_id = event.chat_id
         configs = self.replication_map.get(chat_id)
@@ -1255,6 +1303,9 @@ class TelegramReplicator:
                         and self._matches_source_topic(msg, c)
                         and not (c.get('incoming_only') and getattr(msg, 'out', False))
                     ]
+                    if valid and getattr(msg, 'grouped_id', None):
+                        await self._handle_album(msg, valid, recovering=True)
+                        continue
                     valid = self._drop_duplicates(msg, valid) if valid else []
                     if valid:
                         recovered += 1
@@ -1300,6 +1351,9 @@ class TelegramReplicator:
                             and self._matches_source_topic(msg, c)
                             and not (c.get('incoming_only') and getattr(msg, 'out', False))
                         ]
+                        if valid and getattr(msg, 'grouped_id', None):
+                            await self._handle_album(msg, valid, recovering=True)
+                            continue
                         valid = self._drop_duplicates(msg, valid, quiet=True) if valid else []
                         if valid:
                             logger.warning(f"Vigilante: Msg {msg.id} de {source_key} no llegó por aviso de Telegram. Se envía ahora.")
@@ -1438,6 +1492,9 @@ class TelegramReplicator:
                     logger.info(f"NewMessage: Ignorando mensaje temporal de carga en {event.chat_id}.")
                     return
                 self._last_bot_event_ts[str(event.chat_id)] = time.time()
+                if getattr(event.message, 'grouped_id', None):
+                    await self._handle_album(event.message, valid_configs)
+                    return
                 valid_configs = self._drop_duplicates(event.message, valid_configs)
                 if not valid_configs:
                     return
@@ -2266,8 +2323,43 @@ class TelegramReplicator:
             return True
         return False
 
+    async def _check_image(self, message: Message, check_faces: bool) -> str:
+        """Revisa la imagen de un mensaje: 'ok' (o no trae imagen), 'qr', 'face' o 'unknown' (no se pudo revisar)."""
+        msg_id = message.id
+        # Las imágenes enviadas "como archivo" no son message.photo: se revisan también en los grupos con control de rostros
+        mime_type = getattr(getattr(message, 'document', None), 'mime_type', None) or ""
+        is_image_file = check_faces and mime_type.startswith('image/')
+        if not (message.photo or is_image_file):
+            return 'ok'
+        temp_path = f"temp_img_{abs(int(message.chat_id or 0))}_{msg_id}.jpg"
+        try:
+            await message.download_media(file=temp_path)
+            if qr_detector.tiene_qr(temp_path):
+                logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - QR detectado en la imagen.")
+                return 'qr'
+
+            # Detección de rostros SOLO en las rutas habilitadas (ver is_face_detection_enabled)
+            if check_faces:
+                gemini_key = (os.getenv('GEMINI_API_KEY') or self.gemini_api_key or "").strip()
+                has_face = await face_detector.tiene_rostro_async(temp_path, gemini_key=gemini_key)
+                if has_face is None:
+                    logger.warning(f"Pipeline: Msg {msg_id}: no se pudo revisar si hay rostros. Se envía sin la imagen.")
+                    return 'unknown'
+                if has_face:
+                    logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - Rostro humano detectado en la imagen por IA / Visión (Grupo restringido).")
+                    return 'face'
+        except Exception as e:
+            logger.error(f"Error procesando análisis de imagen en Msg {msg_id}: {e}")
+            return 'unknown' if check_faces else 'ok'  # Sin revisión no se arriesga a filtrar un rostro
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        return 'ok'
+
     # --- PIPELINE ---
-    async def process_message(self, message: Message, priority: int, configs: list, recovering: bool = False):
+    async def process_message(self, message: Message, priority: int, configs: list, recovering: bool = False, album: list = None):
+        """album: todos los mensajes del álbum (incluido `message`, que es el que trae el texto)."""
+        items = album or [message]
         configs = [c for c in (configs or []) if self._matches_source_topic(message, c)]
         if not configs:
             return
@@ -2278,8 +2370,8 @@ class TelegramReplicator:
         
         # Verificar si al menos un destino permite multimedia si no hay texto (respetando exclusión de videos y audios)
         any_media_allowed = any(
-            c.get('allow_media') and not self._media_blocked(message, c)
-            for c in configs
+            c.get('allow_media') and not self._media_blocked(m, c)
+            for c in configs for m in items
         )
         if not original_text and not (message.media and any_media_allowed):
             return
@@ -2296,34 +2388,19 @@ class TelegramReplicator:
 
         # 0.1 CONTROL DE QR CODES Y ROSTROS HUMANOS (IA / OPENCV)
         check_faces = self.is_face_detection_enabled(source_id, configs)
-        # Las imágenes enviadas "como archivo" no son message.photo: se revisan también en los grupos con control de rostros
-        mime_type = getattr(getattr(message, 'document', None), 'mime_type', None) or ""
-        is_image_file = check_faces and mime_type.startswith('image/')
-        drop_image = False
-        if message.photo or is_image_file:
-            temp_path = f"temp_img_{abs(int(message.chat_id or 0))}_{msg_id}.jpg"
-            try:
-                await message.download_media(file=temp_path)
-                if qr_detector.tiene_qr(temp_path):
-                    logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - QR detectado en la imagen.")
-                    return # 🔥 BLOQUEA EL MENSAJE
-
-                # Detección de rostros SOLO en las rutas habilitadas (ver is_face_detection_enabled)
-                if check_faces:
-                    gemini_key = (os.getenv('GEMINI_API_KEY') or self.gemini_api_key or "").strip()
-                    has_face = await face_detector.tiene_rostro_async(temp_path, gemini_key=gemini_key)
-                    if has_face is None:
-                        drop_image = True
-                        logger.warning(f"Pipeline: Msg {msg_id}: no se pudo revisar si hay rostros. Se envía sin la imagen.")
-                    if has_face:
-                        logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - Rostro humano detectado en la imagen por IA / Visión (Grupo restringido).")
-                        return # 🔥 BLOQUEA EL MENSAJE
-            except Exception as e:
-                logger.error(f"Error procesando análisis de imagen en Msg {msg_id}: {e}")
-                drop_image = check_faces  # Sin revisión no se arriesga a filtrar un rostro
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+        media_items, face_found = [], False
+        for item in items:
+            verdict = await self._check_image(item, check_faces)
+            if verdict == 'qr':
+                return # 🔥 BLOQUEA EL MENSAJE (y el álbum completo)
+            if verdict == 'face':
+                face_found = True
+            elif verdict == 'ok':
+                media_items.append(item)
+        if face_found and not media_items:
+            return # 🔥 BLOQUEA EL MENSAJE
+        if face_found:
+            logger.warning(f"Pipeline: Msg {msg_id}: el álbum se envía sin las fotos que tienen rostro.")
 
         logger.info(f"Pipeline: Procesando mensaje de {source_name} ({source_id}). Msg ID: {msg_id}")
 
@@ -2437,8 +2514,8 @@ class TelegramReplicator:
             text_to_send = f"{prefix}\n\n{dest_final_text}".strip() if prefix and dest_final_text else dest_final_text
 
             # Comprobar restricciones multimedia (ej: allow_media=True pero allow_video/allow_audio=False)
-            media_allowed_for_dest = allow_media and not self._media_blocked(message, config)
-            file_to_send = message.media if media_allowed_for_dest and not drop_image else None
+            files = [m.media for m in media_items if m.media and not self._media_blocked(m, config)] if allow_media else []
+            file_to_send = files if len(files) > 1 else (files[0] if files else None)
 
             # Si el destino no permite este archivo multimedia y el mensaje es solo media (sin texto), saltar
             if not text_to_send and not file_to_send:
@@ -2454,12 +2531,26 @@ class TelegramReplicator:
                 logger.info(f"Recuperación: Msg {msg_id} faltaba en {dest_id}, enviándolo ahora.")
 
             try:
-                sent_msg = await self.client.send_message(
-                    dest_id, 
-                    text_to_send, 
-                    reply_to=topic_id,
-                    file=file_to_send
-                )
+                try:
+                    sent_msg = await self.client.send_message(
+                        dest_id, 
+                        text_to_send, 
+                        reply_to=topic_id,
+                        file=file_to_send
+                    )
+                except FloodWaitError:
+                    raise
+                except RPCError as e_album:
+                    if len(files) < 2:
+                        raise
+                    logger.warning(f"Pipeline: Telegram no aceptó el álbum del Msg {msg_id} en {dest_id} ({e_album}). Se envían las fotos sueltas.")
+                    sent_msg = None
+                    for i, f in enumerate(files):
+                        one = await self.client.send_message(dest_id, text_to_send if i == 0 else "", reply_to=topic_id, file=f)
+                        sent_msg = sent_msg or one
+                if isinstance(sent_msg, list):
+                    sent_msg = next(m for m in sent_msg if m)  # el texto del álbum va en la primera foto
+                    logger.info(f"Pipeline: Msg {msg_id} se envió como álbum de {len(files)} archivos.")
                 engine_name = "Gemini IA" if use_gem else "Estándar"
                 logger.info(f"Pipeline: SUCCESS - Msg {msg_id} enviado a {dest_id} [{engine_name}, prefix='{prefix}'].")
                 
