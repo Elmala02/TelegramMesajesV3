@@ -539,6 +539,11 @@ class TelegramReplicator:
             self._last_translation_time = time.time()
             return translated
 
+    # "IM IN" / "I'm in" / "I am in" como frase completa = "ya entré a la operación" (Google lo traduce "ESTOY EN").
+    # Si la frase sigue ("I'm in profit", "I'm in a buy") no aplica y se traduce normal.
+    _IM_IN = (r"(?<![A-Za-z0-9])I\s?['’`´]?\s?A?M\s+IN"
+              r"(?=\s*(?:$|[^\w\s]|_|\n|(?:again|now|guys|already|too|here)\b))")
+
     _PROTECTED_TERMS = [
         (r'(?<![A-Za-z0-9])XAUUSD/GOLD(?![A-Za-z0-9])', 'XTRD01X', 'XAUUSD/GOLD', True),
         (r'(?<![A-Za-z0-9])XAU/USD(?![A-Za-z0-9])', 'XTRD02X', 'XAU/USD', True),
@@ -590,6 +595,7 @@ class TelegramReplicator:
         (r'(?<![A-Za-z0-9])GOLD(?![A-Za-z0-9])', 'XTRD30X', 'GOLD', True),
         (r'(?<![A-Za-z0-9])HIT(?![A-Za-z0-9])', 'XTRD31X', 'HIT', True),
         (r'(?<![A-Za-z0-9])TP(?![A-Za-z0-9])', 'XTRD32X', 'TP', True),
+        (_IM_IN, 'XTRD59X', 'ESTOY DENTRO', True),
     ]
 
     def _protect_trading_terms(self, text: str) -> str:
@@ -687,6 +693,11 @@ class TelegramReplicator:
         """
         if not text: return ""
         text = self.normalize_text(text)
+
+        # Mensaje que solo dice "IM IN" (con o sin emojis): traducción fija, sin consultar al traductor
+        fixed = re.sub(self._IM_IN, 'ESTOY DENTRO', text, flags=re.IGNORECASE)
+        if fixed != text and not re.search(r'[^\W\d_]', fixed.replace('ESTOY DENTRO', '')):
+            return fixed
         
         # Validar si contiene palabras comunes en inglés o malayo
         common_english = ["the", "and", "investors", "strength", "driver", "today", "uncertainty", "running", "spike", "secured", "news", "ready", "now", "manage", "risk", "wait", "break", "even", "take", "profit", "positions", "position"]
@@ -2118,7 +2129,7 @@ class TelegramReplicator:
             "1. TRADUCE TODO EL TEXTO DESCRIPTIVO: Si el mensaje contiene párrafos, explicaciones o frases en cualquier idioma, tradúcelas completamente al español neutro de trading.\n"
             "2. PRESERVA TÉRMINOS TÉCNICOS: Conserva EXACTAMENTE y en mayúsculas términos de ejecución como: BUY, SELL, BUY LIMIT, SELL LIMIT, BUY STOP, SELL STOP, ENTRY, SL, STOP LOSS, TP, TP1, TP2, TP3, TP4, TP5, TP6, TP7, TP8, TP9, TP10, TAKE PROFIT, BREAK EVEN, BE, OPEN, HIT, PIPS, PIP, GOLD, XAUUSD.\n"
             "3. PRESERVA PRECIOS, NÚMEROS Y EMOJIS: No modifiques valores numéricos, rangos de entrada ni elimines emojis o saltos de línea.\n"
-            "4. ELIMINA SLANG RESIDUAL: Traduce expresiones coloquiales malayas (ej. 'junam' -> 'fuerte caída', 'jom fly' -> 'vamos a subir/volar', 'kutip' -> 'asegurar ganancias', 'padu' -> 'sólido/excelente') al contexto financiero en español.\n"
+            "4. ELIMINA SLANG RESIDUAL: Traduce expresiones coloquiales malayas (ej. 'junam' -> 'fuerte caída', 'jom fly' -> 'vamos a subir/volar', 'kutip' -> 'asegurar ganancias', 'padu' -> 'sólido/excelente') al contexto financiero en español. La frase 'IM IN' / 'I'm in' por sí sola significa que ya entró a la operación: tradúcela 'ESTOY DENTRO', nunca 'ESTOY EN'.\n"
             "5. RESPUESTA ÚNICA Y LIMPIA: Devuelve ÚNICAMENTE la traducción final limpia del mensaje. NUNCA incluyas tu proceso de pensamiento, reglas, reflexiones internas ('Rule 2 says:', 'Respuesta limpia:', etc.), ni explicaciones adicionales.\n"
             "6. PROHIBIDO AGREGAR CONTENIDO O CONSEJOS: Traduce EXACTAMENTE el mensaje original. NO añadas opiniones, recomendaciones financieras ni notas inventadas."
         )
