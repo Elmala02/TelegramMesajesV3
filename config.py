@@ -32,7 +32,17 @@ REPLICATION_MAP = {
         # {"dest": -1003702802171, "topic": 2, "name": "MRGOOD", "priority": 2} # Pausado temporalmente
     ],
     -1002455597797: [
-        {"dest": -1004438757585, "name": "Nuevo Destino", "priority": 1, "allow_media": True, "use_gemini": True}
+        # SEZIR CAPITAL: solo imágenes (sin videos, audios, stickers ni archivos), y solo si son de trading y sin rostros
+        {
+            "dest": -1004438757585,
+            "name": "Sezir Capital",
+            "priority": 1,
+            "allow_media": True,
+            "images_only": True,
+            "trading_images_only": True,
+            "enable_face_detection": True,
+            "use_gemini": True
+        }
     ],
     "@aura_capital1": [
         {"dest": -1004367708066, "name": "Aura Capital", "priority": 1, "allow_media": True, "use_gemini": True}

@@ -66,11 +66,34 @@ def detect_face_opencv(ruta_imagen: str):
 
     return False
 
+PROMPT_ROSTRO = (
+    "¿Esta imagen contiene el rostro, cara o cabeza de una persona humana? "
+    "Responde ÚNICAMENTE con 'SI' o 'NO'."
+)
+
+PROMPT_TRADING = (
+    "¿El contenido principal de esta imagen es de trading o mercados financieros? "
+    "Cuenta como SI: gráficos de precios o velas, capturas de MetaTrader, TradingView o un broker, operaciones "
+    "abiertas o cerradas, ganancias, pips o resultados, señales con entrada, SL o TP, análisis de mercado, "
+    "calendario económico o noticias financieras. "
+    "Cuenta como NO: fotos de personas, paisajes, comida, carros, viajes o lujos, memes, frases motivacionales o "
+    "religiosas, saludos, felicitaciones, sorteos y publicidad o promociones. "
+    "Responde ÚNICAMENTE con 'SI' o 'NO'."
+)
+
 async def detect_face_gemini(ruta_imagen: str, gemini_key: str):
     """
     Usa la API de Google Gemini Vision para detectar si hay caras/rostros humanos en la imagen.
     Devuelve True/False, o None si ningún modelo dio una respuesta clara.
     """
+    return await preguntar_gemini(ruta_imagen, gemini_key, PROMPT_ROSTRO, "Rostro humano detectado en la imagen")
+
+async def es_imagen_trading_async(ruta_imagen: str, gemini_key: str = None):
+    """Verifica con Gemini Vision si la imagen es de trading. Devuelve True/False, o None si no se pudo revisar."""
+    return await preguntar_gemini(ruta_imagen, gemini_key, PROMPT_TRADING, "La imagen es de trading")
+
+async def preguntar_gemini(ruta_imagen: str, gemini_key: str, prompt: str, log_si: str):
+    """Hace una pregunta de SI/NO sobre la imagen. Devuelve True/False, o None si ningún modelo respondió claro."""
     if not gemini_key or not os.path.exists(ruta_imagen):
         return None
 
@@ -78,11 +101,6 @@ async def detect_face_gemini(ruta_imagen: str, gemini_key: str):
         with open(ruta_imagen, "rb") as f:
             image_bytes = f.read()
             image_b64 = base64.b64encode(image_bytes).decode("utf-8")
-
-        prompt = (
-            "¿Esta imagen contiene el rostro, cara o cabeza de una persona humana? "
-            "Responde ÚNICAMENTE con 'SI' o 'NO'."
-        )
 
         payload = {
             "contents": [
@@ -116,15 +134,15 @@ async def detect_face_gemini(ruta_imagen: str, gemini_key: str):
                         if candidates and 'content' in candidates[0] and 'parts' in candidates[0]['content']:
                             text_res = candidates[0]['content']['parts'][0].get('text', '').strip().upper()
                             if re.match(r'\W*(SI|SÍ|YES)\b', text_res):
-                                logger.info(f"Gemini IA Visión ({model}): Rostro humano detectado en la imagen.")
+                                logger.info(f"Gemini IA Visión ({model}): {log_si}.")
                                 return True
                             if re.match(r'\W*NO\b', text_res):
                                 return False
                     logger.warning(f"Gemini Visión '{model}' sin respuesta clara (status {resp.status_code}). Probando otro modelo...")
                 except Exception as e_mod:
-                    logger.warning(f"Excepción verificando rostro con Gemini modelo '{model}': {e_mod}")
+                    logger.warning(f"Excepción revisando la imagen con Gemini modelo '{model}': {e_mod}")
     except Exception as e:
-        logger.warning(f"Excepción en detección Gemini IA Visión de rostros: {e}")
+        logger.warning(f"Excepción en la revisión de imagen con Gemini IA Visión: {e}")
 
     return None
 

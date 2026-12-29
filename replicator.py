@@ -2277,8 +2277,20 @@ class TelegramReplicator:
             return True
         return False
 
+    def _is_image_message(self, message: Message) -> bool:
+        """Determina si el mensaje es una foto o una imagen enviada como archivo (los stickers no cuentan)."""
+        if message.photo and not getattr(message, 'web_preview', None):
+            return True
+        mime_type = getattr(getattr(message, 'document', None), 'mime_type', None) or ""
+        return mime_type.startswith('image/') and not getattr(message, 'sticker', None)
+
     def _media_blocked(self, message: Message, config: dict) -> bool:
-        """True si el destino no acepta este tipo de archivo (videos con allow_video=False, audios con allow_audio=False)."""
+        """
+        True si el destino no acepta este tipo de archivo (videos con allow_video=False, audios con allow_audio=False,
+        o cualquier cosa que no sea una imagen con images_only=True).
+        """
+        if config.get('images_only') and message.media and not self._is_image_message(message):
+            return True
         if config.get('allow_video') is False and self._is_video_message(message):
             return True
         if config.get('allow_audio') is False and self._is_audio_message(message):
@@ -2323,12 +2335,14 @@ class TelegramReplicator:
             return True
         return False
 
-    async def _check_image(self, message: Message, check_faces: bool) -> str:
-        """Revisa la imagen de un mensaje: 'ok' (o no trae imagen), 'qr', 'face' o 'unknown' (no se pudo revisar)."""
+    async def _check_image(self, message: Message, check_faces: bool, check_trading: bool = False) -> str:
+        """
+        Revisa la imagen de un mensaje: 'ok' (o no trae imagen), 'qr', 'face', 'no_trading' o 'unknown' (no se pudo revisar).
+        """
         msg_id = message.id
         # Las imágenes enviadas "como archivo" no son message.photo: se revisan también en los grupos con control de rostros
         mime_type = getattr(getattr(message, 'document', None), 'mime_type', None) or ""
-        is_image_file = check_faces and mime_type.startswith('image/')
+        is_image_file = (check_faces or check_trading) and mime_type.startswith('image/')
         if not (message.photo or is_image_file):
             return 'ok'
         temp_path = f"temp_img_{abs(int(message.chat_id or 0))}_{msg_id}.jpg"
@@ -2348,9 +2362,20 @@ class TelegramReplicator:
                 if has_face:
                     logger.warning(f"Pipeline: Mensaje {msg_id} BLOQUEADO - Rostro humano detectado en la imagen por IA / Visión (Grupo restringido).")
                     return 'face'
+
+            # Solo imágenes de trading (rutas con trading_images_only)
+            if check_trading:
+                gemini_key = (os.getenv('GEMINI_API_KEY') or self.gemini_api_key or "").strip()
+                is_trading = await face_detector.es_imagen_trading_async(temp_path, gemini_key=gemini_key)
+                if is_trading is None:
+                    logger.warning(f"Pipeline: Msg {msg_id}: no se pudo revisar si la imagen es de trading. Se envía sin la imagen.")
+                    return 'unknown'
+                if not is_trading:
+                    logger.warning(f"Pipeline: Msg {msg_id}: imagen FRENADA, no es de trading. Si trae texto, se envía solo el texto.")
+                    return 'no_trading'
         except Exception as e:
             logger.error(f"Error procesando análisis de imagen en Msg {msg_id}: {e}")
-            return 'unknown' if check_faces else 'ok'  # Sin revisión no se arriesga a filtrar un rostro
+            return 'unknown' if check_faces or check_trading else 'ok'  # Sin revisión no se arriesga a enviarla
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
@@ -2388,9 +2413,10 @@ class TelegramReplicator:
 
         # 0.1 CONTROL DE QR CODES Y ROSTROS HUMANOS (IA / OPENCV)
         check_faces = self.is_face_detection_enabled(source_id, configs)
+        check_trading = any(c.get('trading_images_only') for c in configs)
         media_items, face_found = [], False
         for item in items:
-            verdict = await self._check_image(item, check_faces)
+            verdict = await self._check_image(item, check_faces, check_trading)
             if verdict == 'qr':
                 return # 🔥 BLOQUEA EL MENSAJE (y el álbum completo)
             if verdict == 'face':
